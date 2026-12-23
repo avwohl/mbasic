@@ -416,7 +416,6 @@ def delete_lines_from_program(program_manager, args: str, runtime=None):
         >>> deleted = delete_lines_from_program(pm, "40")  # Delete line 40
         >>> deleted = delete_lines_from_program(pm, "40-100")  # Delete range
         >>> deleted = delete_lines_from_program(pm, "-40")  # Delete from start
-        >>> deleted = delete_lines_from_program(pm, "40-")  # Delete to end
     """
     if not hasattr(program_manager, 'lines') or not program_manager.lines:
         raise ValueError("No program to delete from")
@@ -424,6 +423,8 @@ def delete_lines_from_program(program_manager, args: str, runtime=None):
     # Parse arguments
     all_line_numbers = sorted(program_manager.lines.keys())
     start, end = parse_delete_args(args, all_line_numbers)
+    if args.rstrip().endswith('-') or end not in program_manager.lines:
+        raise ValueError("Illegal function call")
 
     # Find lines in range
     to_delete = [n for n in all_line_numbers if start <= n <= end]
@@ -1081,7 +1082,7 @@ def serialize_statement(stmt):
         return ''.join(parts)
 
     elif stmt_type == 'LineInputStatementNode':
-        parts = ['LINE INPUT']
+        parts = ['LINE INPUT;' if stmt.keep_cursor else 'LINE INPUT']
         if stmt.file_number is not None:
             parts.append(f" #{serialize_expression(stmt.file_number)},")
         if stmt.prompt is not None:
@@ -1190,6 +1191,8 @@ def serialize_statement(stmt):
         parts = ['PRINT']
         if stmt.file_number is not None:
             parts.append(f" #{serialize_expression(stmt.file_number)},")
+        if stmt.prefix:
+            parts.append(serialize_statement(stmt.prefix)[len('PRINT'):])
         parts.append(f" USING {serialize_expression(stmt.format_string)};")
         parts.append(' ' + '; '.join(serialize_expression(e)
                                      for e in stmt.expressions))
@@ -1515,6 +1518,7 @@ def token_to_operator(token_type):
         TokenType.EQUAL: '=',
         TokenType.NOT_EQUAL: '<>',
         TokenType.LESS_THAN: '<',
+        TokenType.ANY_RELATION: '<=>',
         TokenType.LESS_EQUAL: '<=',
         TokenType.GREATER_THAN: '>',
         TokenType.GREATER_EQUAL: '>=',
@@ -1645,8 +1649,8 @@ def chain_into_program(backend, program, filename, start_line, merge, all_flag,
     if '.' not in os.path.basename(filename):
         filename += '.bas'              # MBASIC supplies .BAS
     try:
-        with open(filename, 'r'):
-            pass
+        with open(filename, 'r') as stream:
+            program.check_program_format(stream)
     except FileNotFoundError:
         # Raised rather than printed so that ON ERROR traps it and a running
         # program stops, as for LOAD and MERGE.
@@ -1659,10 +1663,7 @@ def chain_into_program(backend, program, filename, start_line, merge, all_flag,
             raise ValueError("Illegal function call")
 
     runtime = backend.runtime
-    saved = runtime.get_all_variables()
-    if not all_flag:
-        common = {name.lower() for name in runtime.common_vars}
-        saved = [v for v in saved if v['name'].lower() in common]
+    saved = runtime.chain_state(all_flag, merge, program.line_asts)
     if first is not None:
         program.delete_range(first, last)
 
@@ -1683,7 +1684,5 @@ def chain_into_program(backend, program, filename, start_line, merge, all_flag,
         output(format_error_message(UNDEFINED_LINE_NUMBER))
         return True
 
-    backend.cmd_run(start_line)
-    if saved:
-        runtime.update_variables(saved)
+    backend.cmd_run(start_line, chain_state=saved)
     return None

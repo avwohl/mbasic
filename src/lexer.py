@@ -12,7 +12,7 @@ import re
 from typing import List, Optional
 from src.tokens import Token, TokenType, KEYWORDS
 from src.simple_keyword_case import SimpleKeywordCase
-from src.number_format import exceeds_range, literal_precision, machine_infinity
+from src.number_format import exceeds_range, literal_precision, machine_infinity, to_frcint
 
 
 def create_keyword_case_manager() -> SimpleKeywordCase:
@@ -151,6 +151,24 @@ class Lexer:
             else:
                 break
 
+    def _decimal_digits(self):
+        """FIN ignores spaces between digits, even after a decimal point."""
+        digits = ''
+        while self.current_char() is not None:
+            if self.current_char().isdigit():
+                digits += self.advance()
+            elif self.current_char() in (' ', '\t'):
+                end = self.pos
+                while end < len(self.source) and self.source[end] in ' \t':
+                    end += 1
+                if end == len(self.source) or not self.source[end].isdigit():
+                    break
+                self.column += end - self.pos
+                self.pos = end
+            else:
+                break
+        return digits
+
     def read_number(self) -> Token:
         """
         Read a number literal
@@ -214,31 +232,11 @@ class Lexer:
                 return Token(TokenType.NUMBER, value, start_line, start_column,
                              literal_text=num_str)
 
-        # Check for leading decimal point (.5 syntax)
-        if self.current_char() == '.' and self.peek_char() and self.peek_char().isdigit():
-            num_str += self.advance()  # Consume '.'
-            # Read digits after decimal point
-            while self.current_char() is not None and self.current_char().isdigit():
-                num_str += self.advance()
-        else:
-            # Read decimal digits before decimal point
-            while self.current_char() is not None and self.current_char().isdigit():
-                num_str += self.advance()
-
-            # Check for decimal point
-            # MBASIC allows trailing dot: 100. is valid (same as 100.0)
-            if self.current_char() == '.':
-                next_char = self.peek_char()
-                # Allow trailing dot or dot followed by digits.  "5.E2" is 500: the
-                # dot is part of the number when an exponent with digits follows.
-                # FIN takes the dot first, so "1.E" and "1.ELSE" both keep the
-                # dot; the E+L/Q rule below then ends the number before ELSE/EQV.
-                exp_follows = next_char is not None and next_char.upper() in ['E', 'D']
-                if next_char is None or next_char.isdigit() or not next_char.isalnum() or exp_follows:
-                    num_str += self.advance()  # Consume '.'
-                    # Read digits after decimal point (if any)
-                    while self.current_char() is not None and self.current_char().isdigit():
-                        num_str += self.advance()
+        num_str = self._decimal_digits()
+        if self.current_char() == '.':
+            next_char = self.peek_char()
+            if not num_str or not next_char or not next_char.isalpha() or next_char.upper() in 'ED':
+                num_str += self.advance() + self._decimal_digits()
 
         # Check for scientific notation (E or D).  MBASIC 5.21 FIN takes the
         # letter as an exponent marker even when no digits follow ("1E" is 1),
@@ -251,13 +249,11 @@ class Lexer:
             # Optional sign
             if self.current_char() in ['+', '-']:
                 num_str += self.advance()
-            # Exponent digits (none is allowed)
-            while self.current_char() is not None and self.current_char().isdigit():
-                num_str += self.advance()
+            num_str += self._decimal_digits()
 
-        # Check for type suffix (! # %)
         type_suffix = None
-        if self.current_char() in ['!', '#', '%']:
+        if self.current_char() in ['!', '#', '%'] and (
+                self._in_data_statement() or not any(c in num_str.upper() for c in 'ED')):
             type_suffix = self.advance()
 
         try:
@@ -267,7 +263,7 @@ class Lexer:
                 value_str = num_str.replace('D', 'E').replace('d', 'e')
                 if value_str[-1] in 'Ee+-':
                     value_str = value_str.rstrip('+-').rstrip('Ee')
-                value = float(value_str)
+                value = 0 if value_str == '.' else float(value_str)
             else:
                 value = int(num_str)
         except ValueError:
@@ -276,6 +272,11 @@ class Lexer:
         literal_text = num_str + (type_suffix or '')
         if type_suffix != '%':
             value = self._literal_in_range(value, literal_text)
+        elif not self._in_data_statement():
+            try:
+                value = to_frcint(value)
+            except OverflowError:
+                raise LexerOverflow("Overflow", start_line, start_column) from None
 
         # Keep the source text: the type suffix decides whether this literal
         # is single or double precision, and it cannot be recovered from the
@@ -448,6 +449,35 @@ class Lexer:
                 return True
         return False
 
+    def _keyword_context(self, word):
+        """Recognize words that have a special meaning only in one context."""
+        if word in ('tab', 'spc'):
+            return self.current_char() == '('
+        previous = self.tokens[-1].type if self.tokens else None
+        if word == 'base':
+            return previous == TokenType.OPTION
+        if word in ('all', 'as', 'output'):
+            for token in reversed(self.tokens):
+                if token.type in (TokenType.NEWLINE, TokenType.COLON, TokenType.LINE_NUMBER,
+                                  TokenType.THEN, TokenType.ELSE):
+                    break
+                if word == 'output' and token.type == TokenType.OPEN:
+                    return previous == TokenType.FOR
+                if word == 'all' and token.type == TokenType.CHAIN:
+                    return previous == TokenType.COMMA
+                if word == 'as' and token.type in (TokenType.FIELD, TokenType.NAME, TokenType.OPEN):
+                    return previous not in (TokenType.COMMA, TokenType.AS, TokenType.LPAREN, TokenType.NAME)
+            return False
+        if word in ('remark', 'help', 'set', 'show', 'settings', 'showsettings', 'setsetting', 'limits'):
+            if (word == 'settings' and previous == TokenType.SHOW or
+                    word == 'set' and previous == TokenType.HELP):
+                return True
+            if previous not in (None, TokenType.NEWLINE, TokenType.LINE_NUMBER, TokenType.COLON,
+                                TokenType.THEN, TokenType.ELSE):
+                return False
+            return not self.source[self.pos:].lstrip(' \t').startswith(('=', '(', '['))
+        return True
+
     def read_identifier(self) -> Token:
         """
         Read an identifier or keyword.
@@ -490,7 +520,9 @@ class Lexer:
 
         # Check if it's a keyword (case-insensitive, normalize to lowercase)
         ident_lower = ident.lower()
-        if ident_lower in KEYWORDS:
+        if len(ident.rstrip('$%!#')) > 40 and not self._in_data_statement():
+            return Token(TokenType.ILLEGAL, ident, start_line, start_column)
+        if ident_lower in KEYWORDS and self._keyword_context(ident_lower):
             token = Token(KEYWORDS[ident_lower], ident_lower, start_line, start_column)
             # Register keyword and get display case based on policy
             display_case = self.keyword_case_manager.register_keyword(ident_lower, ident, start_line, start_column)
@@ -669,7 +701,7 @@ class Lexer:
                (char == '&' and self.peek_char() and
                 (self.peek_char().upper() in ['H', 'O'] or
                  self.peek_char().isdigit())) or \
-               (char == '.' and self.peek_char() and self.peek_char().isdigit()):
+               char == '.':
                 self.tokens.append(self.read_number())
                 continue
 
@@ -738,10 +770,10 @@ class Lexer:
                     self.advance()
                 else:
                     self.tokens.append(Token(TokenType.GREATER_THAN, '>', start_line, start_column))
-            elif char == '(':
+            elif char in '([':
                 self.tokens.append(Token(TokenType.LPAREN, '(', start_line, start_column))
                 self.advance()
-            elif char == ')':
+            elif char in ')]':
                 self.tokens.append(Token(TokenType.RPAREN, ')', start_line, start_column))
                 self.advance()
             elif char == ',':

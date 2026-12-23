@@ -20,7 +20,7 @@ statement; RUN, then LIST):
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest import mock
 
 try:
@@ -227,7 +227,12 @@ def _chain_backend(lines):
     for number, text in lines:
         program.add_line(number, text)
     backend = SimpleNamespace(program=program, runtime=Runtime({}, {}), runs=[])
-    backend.cmd_run = lambda start=None: backend.runs.append(start)
+    def run(start=None, chain_state=None):
+        backend.runs.append(start)
+        backend.runtime.reset_for_run(program.line_asts, program.lines)
+        backend.runtime.restore_chain_state(chain_state)
+
+    backend.cmd_run = run
     return backend
 
 
@@ -253,3 +258,31 @@ def test_chain_helper_for_tk_and_curses_follows_the_binary(tmp_path, monkeypatch
     assert chain_into_program(*args, "zb3", None, True, False, (10, 10), out.append,
                               lambda: None) is None
     assert backend.runs == [None]
+
+
+@pytest.mark.parametrize("module, backend_name", [
+    ("src.ui.tk_ui", "TkBackend"),
+    ("src.ui.curses_ui", "CursesBackend"),
+])
+@pytest.mark.parametrize("command", ["CHAIN", "CHAIN MERGE"])
+def test_chain_transfers_control_and_common(tmp_path, monkeypatch, capsys, module, backend_name, command):
+    """Run the actual backend commands without a window or a terminal."""
+    from src.interpreter import Interpreter
+    from src.runtime import Runtime
+
+    backend_class = getattr(pytest.importorskip(module), backend_name)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "part2.bas").write_text("100 PRINT A(1);N\n")
+    source = ('10 DIM A(5):A(1)=42:N=1\n20 COMMON A(),N\n'
+              f'30 {command} "part2",100\n40 PRINT "OLD"\n')
+    backend = _backend([])
+    ok, errors = backend.program.load_from_text(source, "main.bas")
+    assert ok and not errors
+    backend.runtime = Runtime(backend.program.line_asts, backend.program.lines)
+    backend.interpreter = Interpreter(backend.runtime)
+    backend.interpreter.interactive_mode = backend
+    backend.cmd_run = MethodType(backend_class.cmd_run, backend)
+    backend.cmd_chain = MethodType(backend_class.cmd_chain, backend)
+    backend.interpreter.run()
+    assert capsys.readouterr().out == " 42  1 \n"
+    assert backend.output == []

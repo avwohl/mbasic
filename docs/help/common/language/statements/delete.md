@@ -21,7 +21,10 @@ To delete program lines.
 
 ## Remarks
 
-BASIC-80 always returns to command level after a DELETE is executed. If <line number> does not exist, an "Illegal function call" error occurs.
+The last line of the range must exist. The first line can be absent.
+A missing final line or a trailing hyphen gives `Illegal function call`. The CLI keeps all lines.
+A successful `DELETE` returns to the prompt and invalidates `CONT`.
+Use `DELETE .` to remove the current line in the CLI.
 
 ## Example
 

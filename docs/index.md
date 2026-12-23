@@ -4,7 +4,7 @@ Welcome to the complete documentation for MBASIC-2025, a Python implementation o
 
 ## What is MBASIC-2025?
 
-MBASIC 5.21 is a classic BASIC dialect from the CP/M era (late 1970s - early 1980s). MBASIC-2025 provides 100% compatibility with MBASIC 5.21 programs while offering modern user interfaces and cross-platform support.
+MBASIC 5.21 is a BASIC dialect from the CP/M era. MBASIC-2025 runs BASIC programs on modern systems and offers several user interfaces.
 
 ## Quick Links
 
@@ -70,8 +70,8 @@ MBASIC 5.21 is a classic BASIC dialect from the CP/M era (late 1970s - early 198
 
 ## Key Features
 
-- ✅ **THREE Complete Implementations** - Interactive interpreter AND two compiler backends (Z80/8080 + JavaScript)
-- ✅ **100% MBASIC 5.21 Compatibility** - Run authentic MBASIC programs unchanged
+- Interactive interpreter and two compiler backends (Z80/8080 and JavaScript)
+- [MBASIC 5.21 compatibility](dev/MBASIC_521_INTERPRETER_REVIEW.md) — Test results and known differences in the Python interpreter
 - ✅ **Generates CP/M Executables** - Compile to native .COM files for 8080 or Z80 processors
 - ✅ **Generates JavaScript** - Compile to standalone JavaScript for browsers and Node.js
 - ✅ **Multiple User Interfaces** - CLI, Curses terminal, Tkinter GUI, or Web browser

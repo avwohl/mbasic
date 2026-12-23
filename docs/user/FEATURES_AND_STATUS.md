@@ -2,19 +2,21 @@
 
 ## Features
 
-✓ **Complete MBASIC 5.21 implementation**
-- 100% parser coverage for valid MBASIC programs
-- All core language features (math, strings, arrays, control flow)
+The [interpreter review](../dev/MBASIC_521_INTERPRETER_REVIEW.md) compares the Python CLI with MBASIC 5.21 for CP/M.
+It lists verified fixes and remaining differences.
+
+**MBASIC 5.21 interpreter**
+- Core language features (math, strings, arrays, control flow)
 - Sequential and random file I/O (OPEN, CLOSE, FIELD, GET, PUT, etc.)
-- Error handling (ON ERROR GOTO/GOSUB, RESUME)
+- Error handling (ON ERROR GOTO, RESUME)
 - Interactive command mode (REPL)
 - File execution mode
 
-✓ **Complete language support**
+**Language support**
 - Variables with type suffixes ($, %, !, #)
 - Arrays with DIM
 - Control flow (IF/THEN/ELSE, FOR/NEXT, WHILE/WEND, GOSUB/RETURN, GOTO, ON GOTO/GOSUB)
-- All arithmetic, relational, and logical operators
+- Arithmetic, relational, and logical operators
 - 50+ built-in functions (SIN, COS, CHR$, LEFT$, MKI$/CVI, etc.)
 - User-defined functions (DEF FN)
 - DATA/READ/RESTORE
@@ -22,7 +24,7 @@
 - Sequential file I/O (OPEN, CLOSE, PRINT#, INPUT#, LINE INPUT#, WRITE#, EOF)
 - Random file I/O (FIELD, GET, PUT, LSET, RSET, LOC, LOF)
 - Binary file I/O (MKI$/MKS$/MKD$, CVI/CVS/CVD)
-- Error handling (ON ERROR GOTO/GOSUB, RESUME, ERL, ERR)
+- Error handling (ON ERROR GOTO, RESUME, ERL, ERR)
 - File system operations (KILL, NAME AS, RESET)
 - Non-blocking keyboard input (INKEY$)
 - Execution tracing (TRON/TROFF)
@@ -35,7 +37,7 @@
 
 ## Implementation Status
 
-### Core Interpreter (✓ Complete)
+### Core Interpreter
 
 - ✓ Runtime state management
 - ✓ Variable storage (all type suffixes)
@@ -47,13 +49,13 @@
 - ✓ ON GOTO/ON GOSUB (computed jumps)
 - ✓ DATA/READ/RESTORE
 - ✓ Expression evaluation
-- ✓ All operators
+- ✓ Arithmetic, relational and logical operators
 - ✓ 50+ built-in functions
 - ✓ User-defined functions (DEF FN)
 - ✓ Sequential file I/O (OPEN, CLOSE, PRINT#, INPUT#, LINE INPUT#, WRITE#, EOF)
 - ✓ Random file I/O (FIELD, GET, PUT, LSET, RSET, LOC, LOF)
 - ✓ Binary file I/O (MKI$/MKS$/MKD$, CVI/CVS/CVD)
-- ✓ Error handling (ON ERROR GOTO/GOSUB, RESUME, ERL, ERR)
+- ✓ Error handling (ON ERROR GOTO, RESUME, ERL, ERR)
 - ✓ File system operations (KILL, NAME AS, RESET)
 - ✓ Non-blocking input (INKEY$)
 - ✓ Execution tracing (TRON/TROFF)
@@ -61,7 +63,7 @@
 - ✓ SWAP statement
 - ✓ MID$ assignment
 
-### Interactive Mode (✓ Complete)
+### Interactive Mode
 
 - ✓ Line entry and editing
 - ✓ RUN command
@@ -75,14 +77,12 @@
 - ✓ CONT (continue after STOP or Ctrl+C)
 - ✓ EDIT command (line editor)
 
-### Implementation Complete
+### Interpreter and compiler differences
 
-**Both interpreter and compiler are 100% feature-complete!**
-
-**Interpreter Mode:**
-- All core MBASIC 5.21 features work perfectly
-- Hardware features (PEEK/POKE/INP/OUT) generate warnings (not applicable in modern environment)
-- LPRINT works (outputs to console)
+**Interpreter mode**
+- The CLI loads and saves text listings.
+- `PEEK` returns a random byte and `INP` returns zero. `POKE` and `OUT` discard the value.
+- The CLI has no printer output for `LPRINT` or `LLIST`.
 
 **Compiler Mode:**
 - **EVERYTHING works** - including hardware features!

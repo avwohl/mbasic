@@ -209,14 +209,14 @@ class CLIDebugger:
         # Store original cmd_run
         original_run = self.interactive.cmd_run
 
-        def enhanced_run(start_line=None):
+        def enhanced_run(start_line=None, chain_state=None):
             """Enhanced RUN with breakpoint support
 
             Args:
                 start_line: Optional line number to start execution at
             """
             # Call original to set up runtime/interpreter
-            original_run(start_line=start_line)
+            original_run(start_line=start_line, chain_state=chain_state)
 
             # If we have breakpoints, modify interpreter behavior
             if self.breakpoints and self.interactive.program_interpreter:

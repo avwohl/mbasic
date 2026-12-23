@@ -303,6 +303,12 @@ class ProgramManager:
                          int(match.group(1)) if match else 0)
         return True
 
+    @staticmethod
+    def check_program_format(stream):
+        """Reject tokenized and protected files before an edit can remove lines."""
+        if stream.buffer.peek(1)[:1] in (b'\xff', b'\xfe'):
+            raise RuntimeError("Bad file mode")
+
     def load_from_file(self, filename: str) -> Tuple[bool, List[Tuple[int, str]]]:
         """Load program from file.
 
@@ -321,6 +327,7 @@ class ProgramManager:
             IOError: If file cannot be read
         """
         with open(filename, 'r') as f:
+            self.check_program_format(f)
             return self._load_from_stream(f, filename)
 
     def load_from_text(self, text: str, filename: str) -> Tuple[bool, List[Tuple[int, str]]]:
@@ -408,6 +415,7 @@ class ProgramManager:
             IOError: If file cannot be read
         """
         with open(filename, 'r') as f:
+            self.check_program_format(f)
             return self._merge_from_stream(f, filename)
 
     def merge_from_text(self, text: str, filename: str) -> Tuple[bool, List[Tuple[int, str]], int, int]:

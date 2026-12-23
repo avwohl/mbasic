@@ -317,41 +317,34 @@ class UsingFormatter:
 
         Returns formatted string
         """
-        result = []
-        value_idx = 0
-        fields = self.fields
+        def get_value(index):
+            precision = digits[index] if digits is not None and index < len(digits) else SINGLE_DIGITS
+            return values[index], precision
 
+        return ''.join(self.format_chunks(len(values), get_value))
+
+    def format_chunks(self, count, get_value, stop_after_value=False):
+        """Emit literals before asking the caller to evaluate each field."""
+        index = 0
         while True:
-            for field_type, field_spec in fields:
-                if field_type == 'literal':
-                    result.append(field_spec)
+            for kind, spec in self.fields:
+                if kind == 'literal':
+                    yield spec
                     continue
-
-                if value_idx >= len(values):
-                    return ''.join(result)
-
-                if field_type == 'string':
-                    result.append(
-                        self.format_string_field(str(values[value_idx]), field_spec))
+                if index >= count:
+                    return
+                value, digits = get_value(index)
+                if isinstance(value, str) != (kind == 'string'):
+                    raise TypeError("Type mismatch")
+                if kind == 'string':
+                    yield self.format_string_field(value, spec)
                 else:
-                    value = values[value_idx]
-                    # Convert to number if needed
-                    if isinstance(value, str):
-                        try:
-                            value = float(value)
-                        except ValueError:
-                            value = 0
-                    value_digits = SINGLE_DIGITS
-                    if digits is not None and value_idx < len(digits):
-                        value_digits = digits[value_idx]
-                    result.append(
-                        self.format_numeric_field(value, field_spec, value_digits))
-                value_idx += 1
-
-            if value_idx >= len(values) or not self.has_field():
-                # Nothing left to place, or nowhere to place it - the caller
-                # reports the second case, once the literal text is out.
-                return ''.join(result)
+                    yield self.format_numeric_field(value, spec, digits)
+                index += 1
+                if stop_after_value and index == count:
+                    return
+            if index >= count or not self.has_field():
+                return
 
     def format_string_field(self, value, spec):
         """Format a string according to string field specification"""
@@ -540,7 +533,7 @@ class BuiltinFunctions:
     #: the one being evaluated. None when no PRINT is running.
     print_column = None
 
-    def __init__(self, runtime, io_provider=None):
+    def __init__(self, runtime, io_provider=None, file_stream=None):
         """
         Args:
             runtime: the Runtime whose files and state these functions act on.
@@ -552,6 +545,7 @@ class BuiltinFunctions:
                 tests gets.
         """
         self.runtime = runtime
+        self.file_stream = file_stream
         self.io_provider = io_provider
 
     # ========================================================================
@@ -1147,7 +1141,8 @@ class BuiltinFunctions:
             file_info = self.runtime.files[file_num]
             if file_info['mode'] in ('O', 'A'):
                 raise ValueError(f"File #{file_num} not open for input")    # Bad file mode
-            file_handle = file_info['handle']
+            file_handle = (self.file_stream(file_num, file_info) if self.file_stream
+                           else file_info['handle'])
             # Same reason as _note_random: a retried statement would read the
             # NEXT bytes rather than the ones the abandoned attempt saw.
             attempt = getattr(self.runtime, 'statement_attempt', None)
@@ -1155,6 +1150,8 @@ class BuiltinFunctions:
                 attempt.note_file_position(file_num, file_handle)
 
             data = file_handle.read(num)
+            if file_info['mode'] == 'R' and len(data) < num:
+                raise ValueError("FIELD overflow")
             if file_info['mode'] == 'I':
                 # A ^Z (end of a CP/M file) or the end of the file before n characters
                 # is Input past end, and nothing is returned

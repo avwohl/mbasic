@@ -1,5 +1,9 @@
 # Divergences from MBASIC 5.21 still outstanding
 
+The [December 2026 interpreter review](MBASIC_521_INTERPRETER_REVIEW.md)
+compares the Python CLI with the source specification and the 5.21 binary.
+It lists the fixes and remaining differences. This file records earlier issues and decisions.
+
 Found by cross-checking `basic/dev/tests_with_results/` against the real binary
 under cpmemu, and by a sweep of the whole error catalogue. Everything here was
 measured against `com/mbasic.com`, and most of it was also traced back to the
@@ -717,8 +721,8 @@ error (`--compile-js`, `--compile-c`). The JavaScript runtime prints
 `?Syntax error` without the line number (#41). A line number that is too large
 or missing, and an `&H` or `&O` overflow, still stop the compilation.
 
-An unterminated string is still a Syntax error here, where the binary accepts
-`PRINT "abc` and prints `abc`. This difference is older than #53.
+Verified in December 2026. Both the CLI and the binary accept `PRINT "abc`
+without a final quote and print `abc`.
 
 One case is fixed. `WRITE` with a `,` or `;` after the last item (`WRITE 1;`,
 `WRITE #1,2,`) is accepted at entry and on LOAD, and LIST and RENUM keep its
@@ -1020,13 +1024,12 @@ Each item was measured on the binary. Test:
   the DEF types of the call in `FunctionCallNode.def_types`.
 - `FIELD NAME$` (a reserved word, so `NAME` then `$`) is a Syntax error of the
   whole statement in the JavaScript backend too. It reported `Type mismatch` before.
-- Not done: a variable in the body of a `DEF FN` that gets its type from a
-  `DEFxxx` after the `DEF FN` (`DEF FNE(X)=X+Y: DEFSTR Y: Y="5": PRINT FNE(1)`
-  is `Type mismatch` on the binary, which reads the type when the call runs).
-  The interpreter types the body variables when the line is read. The
-  JavaScript compiler takes the DEF types of the whole program (`DEFINT X`
-  after `X=1.5` also makes the earlier `X` an integer). Both come from the
-  design of the typed variables, not from one statement.
+- Verified for the interpreter in December 2026. A later `DEFSTR` affects
+  a variable in a `DEF FN` body at the time of the call.
+  Both interpreters report `Type mismatch` for
+  `DEF FNE(X)=X+Y: DEFSTR Y: Y="5": PRINT FNE(1)`.
+  The earlier JavaScript test found that `DEFINT X` after `X=1.5` also made
+  the earlier `X` an integer. The interpreter review did not test JavaScript.
 - Done: a `FOR` enters its `NEXT` on the binary, also when the loop runs.
   With another name (`FOR I=1 TO 2: PRINT "a": NEXT J`) the error `NEXT without
   FOR` comes at the `FOR`, with the line of the `NEXT`, before the body runs, and

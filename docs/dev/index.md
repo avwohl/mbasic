@@ -2,8 +2,8 @@
 
 This section contains implementation notes, design decisions, and development history for the MBASIC project.
 
-**Last Updated:** 2026-10-27
-**Total Documents:** 68
+**Last Updated:** 2026-12-22
+**Total Documents:** 70
 
 ## What's Here
 
@@ -96,7 +96,8 @@ port I/O — but they are not required. Read
 
 ### Work in Progress
 
-- [Mbasic 521 Divergences Todo](MBASIC_521_DIVERGENCES_TODO.md)
+- [Python interpreter review against MBASIC 5.21](MBASIC_521_INTERPRETER_REVIEW.md) — Tests, fixes and remaining differences
+- [Earlier MBASIC 5.21 issues and decisions](MBASIC_521_DIVERGENCES_TODO.md)
 
 ### Other
 

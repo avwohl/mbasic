@@ -4,6 +4,17 @@ This document covers line ending handling and CP/M file format compatibility (^Z
 
 ## Line Ending Differences
 
+### Sequential output in the Python interpreter
+
+`PRINT #` and `WRITE #` use the host convention for line breaks by default.
+To write CRLF on any host, enter `SET "cpm_line_endings" 1` before you open the file.
+Use `SET "cpm_line_endings" 0` to restore the default.
+This option controls the line breaks that the interpreter generates. It has no effect on program files or bytes inside a string.
+
+`CHR$(233)` writes one byte, `E9` in hexadecimal.
+`CHR$(10)` writes a single LF even with this option on.
+A Ctrl+Z byte marks the end of sequential input.
+
 ### Background
 
 Different operating systems use different line ending conventions:

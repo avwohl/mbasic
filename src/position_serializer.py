@@ -433,6 +433,7 @@ class PositionSerializer:
                 TokenType.EQUAL: '=',
                 TokenType.LESS_THAN: '<',
                 TokenType.GREATER_THAN: '>',
+                TokenType.ANY_RELATION: '<=>',
                 TokenType.LESS_EQUAL: '<=',
                 TokenType.GREATER_EQUAL: '>=',
                 TokenType.NOT_EQUAL: '<>',

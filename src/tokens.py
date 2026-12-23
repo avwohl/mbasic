@@ -133,6 +133,7 @@ class TokenType(Enum):
     GREATER_THAN = auto()    # >
     LESS_EQUAL = auto()      # <=
     GREATER_EQUAL = auto()   # >=
+    ANY_RELATION = auto()    # all three distinct signs
 
     # Operators - Logical
     NOT = auto()

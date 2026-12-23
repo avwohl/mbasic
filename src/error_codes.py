@@ -208,6 +208,7 @@ _MESSAGE_CODES = (
 #: not. Checked after the message, because a ValueError carrying "Type
 #: mismatch" is a type mismatch, not an illegal function call.
 _TYPE_CODES = (
+    (FileNotFoundError, 53),
     (ZeroDivisionError, 11),
     (OverflowError, 6),
     (IndexError, 9),

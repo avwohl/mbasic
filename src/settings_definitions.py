@@ -116,6 +116,16 @@ SETTING_DEFINITIONS: Dict[str, SettingDefinition] = {
         scope=SettingScope.GLOBAL,
     ),
 
+    "cpm_line_endings": SettingDefinition(
+        key="cpm_line_endings",
+        type=SettingType.BOOLEAN,
+        default=False,
+        description="Use CR and LF for sequential file output",
+        help_text="Enable this option to end each PRINT # or WRITE # line with CR and LF. "
+                  "The default uses the line ending of the host system.",
+        scope=SettingScope.PROJECT,
+    ),
+
     # File name settings
     "cpm_file_names": SettingDefinition(
         key="cpm_file_names",

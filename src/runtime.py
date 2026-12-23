@@ -13,7 +13,8 @@ This module manages:
 """
 
 import time
-from src.ast_nodes import DataStatementNode, DefFnStatementNode
+from contextlib import contextmanager
+from src.ast_nodes import CommonStatementNode, DataStatementNode, DefFnStatementNode, IfStatementNode
 from src.deftypes import DefTable, make_dynamic
 from src.mbasic_rnd import MbasicRandom
 from src.number_format import coerce_to_type
@@ -186,6 +187,18 @@ class Runtime:
         self.set_variable_raw('err%', 0)
         self.set_variable_raw('erl%', 0)
 
+    @staticmethod
+    def _declarations(statements, nested=False):
+        """Find declarations in source order, including skipped IF branches."""
+        for stmt in statements:
+            if isinstance(stmt, IfStatementNode):
+                yield from Runtime._declarations(stmt.then_statements or (), True)
+                yield from Runtime._declarations(stmt.else_statements or (), True)
+            elif isinstance(stmt, (CommonStatementNode, DataStatementNode)):
+                # The scan starts at a line number or a colon.
+                if not nested or stmt.after_colon:
+                    yield stmt
+
     def setup(self):
         """
         Initialize runtime by building lookup tables.
@@ -200,25 +213,24 @@ class Runtime:
             # Old style: ProgramNode AST - extract lines
             lines_to_process = self._ast_or_line_table.lines
 
-        # Build statement table and extract DATA values and DEF FN definitions
+        # A UI can call setup again after reset_for_run.
+        self.data_items.clear()
+        self.data_line_map.clear()
+        self.data_pointer = 0
+        self.common_vars.clear()
         for line in lines_to_process:
             for stmt_offset, stmt in enumerate(line.statements):
                 # Add to statement table with PC
                 pc = PC(line.line_number, stmt_offset)
                 self.statement_table.add(pc, stmt)
 
-                # Extract DATA (a DEF FN is known when the DEF FN statement runs, as on the binary)
-                if isinstance(stmt, DataStatementNode):
-                    # Store data values and track which line they came from
-                    for value in stmt.values:
-                        data_index = len(self.data_items)
-                        if isinstance(value, list):
-                            # Flatten nested lists
-                            for v in value:
-                                self.data_line_map[len(self.data_items)] = line.line_number
-                                self.data_items.append(v)
-                        else:
-                            self.data_line_map[data_index] = line.line_number
+            for stmt in self._declarations(line.statements):
+                if isinstance(stmt, CommonStatementNode):
+                    self.common_vars.extend(stmt.variables)
+                else:
+                    for item in stmt.values:
+                        for value in item if isinstance(item, list) else (item,):
+                            self.data_line_map[len(self.data_items)] = line.line_number
                             self.data_items.append(value)
 
         # A program with a DEFtype statement reads its types from the run-time table
@@ -636,8 +648,9 @@ class Runtime:
 
         fake_token = FakeToken()
 
-        # Call set_variable for uniform handling
-        self.set_variable(name, type_suffix, value, token=fake_token)
+        # ERL holds an unsigned line number. Assignments to BASIC integer
+        # variables still go through the signed range check.
+        self.set_variable(name, type_suffix, value, token=fake_token, keep_value=full_name == 'erl%')
 
     @property
     def string_space_size(self):
@@ -698,6 +711,18 @@ class Runtime:
         if size > free:
             raise RuntimeError("Out of string space")
         self._string_slack = free - size
+
+    @contextmanager
+    def local_parameters(self, parameters):
+        """Restore each global entry even if a parameter assignment fails."""
+        keys = {self._resolve_variable_name(p.name, p.type_suffix)[0] for p in parameters}
+        saved = {key: self._variables.pop(key) for key in keys if key in self._variables}
+        try:
+            yield
+        finally:
+            for key in keys:
+                self._variables.pop(key, None)
+            self._variables.update(saved)
 
     def clear_variables(self):
         """Clear all variables."""
@@ -892,7 +917,6 @@ class Runtime:
         dims = array_info['dims']
         data = array_info['data']
 
-        # Calculate flat index using global array_base
         index = self._calculate_array_index(subscripts, dims, self.array_base)
 
         # Bounds check
@@ -963,7 +987,6 @@ class Runtime:
         dims = array_info['dims']
         data = array_info['data']
 
-        # Calculate flat index using global array_base
         index = self._calculate_array_index(subscripts, dims, self.array_base)
 
         if index < 0 or index >= len(data):
@@ -1542,7 +1565,7 @@ class Runtime:
                 'type_suffix': type_suffix,
                 'is_array': True,
                 'dimensions': array_data['dims'],
-                'base': self.array_base,  # Global OPTION BASE setting
+                'base': self.array_base,
                 'original_case': array_data.get('original_case', base_name),  # Include canonical case for display
                 'last_read': array_data.get('last_read'),  # Tracking info for array access
                 'last_write': array_data.get('last_write'),
@@ -1752,6 +1775,69 @@ class Runtime:
         """Clear all breakpoints."""
         self.breakpoints.clear()
 
+    def close_files(self, ignore_errors=False):
+        """Close the handles before deleting their channel entries."""
+        for number, channel in list(self.files.items()):
+            try:
+                handle = channel['handle'] if isinstance(channel, dict) else channel
+                handle.close()
+            except OSError:
+                if not ignore_errors:
+                    raise
+            del self.files[number]
+        self.field_buffers.clear()
+
+    def _common_names(self, lines):
+        """Scan the current source, including declarations after CHAIN."""
+        for line_number in sorted(lines):
+            for stmt in self._declarations(lines[line_number].statements):
+                if isinstance(stmt, CommonStatementNode):
+                    for name in stmt.variables:
+                        yield line_number, name
+
+    def chain_state(self, all_flag, merge, lines):
+        """Save the selected storage entries before CHAIN replaces the program."""
+        if all_flag:
+            scalars = {k: v for k, v in self._variables.items() if k not in ('err%', 'erl%', 'ers%')}
+            arrays = self._arrays.copy()
+        else:
+            scalars, arrays = {}, {}
+            for line, declaration in self._common_names(lines):
+                array = declaration.endswith('()')
+                name, suffix = split_variable_name_and_suffix(declaration.removesuffix('()').lower())
+                key = name + (suffix or self.def_table.for_name(name))
+                source, saved = (self._arrays, arrays) if array else (self._variables, scalars)
+                if key not in source or (not array and key in saved):
+                    error = ValueError("Illegal function call")
+                    error.error_pc = PC.from_line(line)
+                    raise error
+                saved[key] = source[key]
+
+        defaults = None
+        if merge:
+            defaults = self.def_table.suffix.copy(), self.array_base, self.option_base_executed
+        elif self.array_base:
+            # MBASIC stores the element count in each dimension. A plain
+            # CHAIN resets the base to zero, so each upper bound drops by one.
+            for name, entry in arrays.items():
+                rebased = dict(entry, dims=[d - 1 for d in entry['dims']])
+                for key in ('last_read_subscripts', 'last_write_subscripts'):
+                    if entry.get(key):
+                        rebased[key] = [n - 1 for n in entry[key]]
+                arrays[name] = rebased
+        return scalars, arrays, defaults
+
+    def restore_chain_state(self, state):
+        """Attach the saved entries to the new program after setup."""
+        scalars, arrays, defaults = state
+        self._variables.update(scalars)
+        self._arrays.update(arrays)
+        if defaults:
+            suffixes, self.array_base, self.option_base_executed = defaults
+            self.def_table.suffix.update(suffixes)
+        # The editor can have parsed the target with the previous DEF types.
+        make_dynamic(self._ast_or_line_table, self.def_table, force=True)
+
     def reset_for_run(self, ast_or_line_table, line_text_map=None):
         """Reset runtime for RUN command - like CLEAR + reload program.
 
@@ -1762,7 +1848,6 @@ class Runtime:
 
         Preserves:
         - Breakpoints (persist across runs)
-        - common_vars (preserved for CHAIN compatibility)
 
         Args:
             ast_or_line_table: New program AST or line table
@@ -1785,24 +1870,12 @@ class Runtime:
         self.execution_stack.clear()
         self.for_loop_states.clear()
 
-        # Clear DATA
-        self.data_items.clear()
-        self.data_pointer = 0
-        self.data_line_map.clear()
+        self.cont_pc = None
 
         # Clear user functions
         self.user_functions.clear()
 
-        # Close all files
-        for file_num in list(self.files.keys()):
-            try:
-                file_obj = self.files[file_num]
-                if hasattr(file_obj, 'close'):
-                    file_obj.close()
-            except:
-                pass
-        self.files.clear()
-        self.field_buffers.clear()
+        self.close_files(ignore_errors=True)
 
         # Clear error handling
         self.error_handler = None
@@ -1827,39 +1900,6 @@ class Runtime:
         self.pc = PC.halted()
         self.npc = None
 
-        # Process program lines to rebuild statement table
-        if isinstance(self._ast_or_line_table, dict):
-            # Sort by line number since dict preserves insertion order, not numerical order
-            lines_to_process = [self._ast_or_line_table[k] for k in sorted(self._ast_or_line_table.keys())]
-        else:
-            lines_to_process = self._ast_or_line_table.lines
-
-        for line in lines_to_process:
-            for stmt_offset, stmt in enumerate(line.statements):
-                pc = PC(line.line_number, stmt_offset)
-                self.statement_table.add(pc, stmt)
-
-                # Extract DATA (a DEF FN is known when the DEF FN statement runs, as on the binary)
-                if isinstance(stmt, DataStatementNode):
-                    for value in stmt.values:
-                        data_index = len(self.data_items)
-                        if isinstance(value, list):
-                            for v in value:
-                                self.data_line_map[len(self.data_items)] = line.line_number
-                                self.data_items.append(v)
-                        else:
-                            self.data_line_map[data_index] = line.line_number
-                            self.data_items.append(value)
-
-        # A program with a DEFtype statement reads its types from the run-time table
-        self.def_table.reset()
-        make_dynamic(lines_to_process, self.def_table, force=self.dynamic_types)
-
-        # Initialize PC to first statement
-        self.pc = self.statement_table.first_pc()
-
-        # NOTE: self.breakpoints is NOT cleared - breakpoints persist across RUN
-        # NOTE: self.common_vars is NOT cleared - preserved for CHAIN compatibility
-
+        self.setup()
         return self
 

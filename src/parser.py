@@ -962,12 +962,22 @@ class Parser:
         """Parse relational operators: =, <>, <, >, <=, >="""
         left = self.parse_additive()
 
-        while self.match(TokenType.EQUAL, TokenType.NOT_EQUAL, TokenType.LESS_THAN,
-                         TokenType.GREATER_THAN, TokenType.LESS_EQUAL, TokenType.GREATER_EQUAL):
-            op = self.advance()
+        relations = {
+            '=': TokenType.EQUAL, '<': TokenType.LESS_THAN, '>': TokenType.GREATER_THAN,
+            '<>': TokenType.NOT_EQUAL, '<=': TokenType.LESS_EQUAL, '=>': TokenType.GREATER_EQUAL,
+            '<=>': TokenType.ANY_RELATION,
+        }
+        while self.current() and self.current().type in relations.values():
+            op = self.current()
+            signs = ''
+            while self.current() and self.current().type in relations.values():
+                signs += self.advance().value
+            relation = relations.get(''.join(sorted(signs)))
+            if relation is None:
+                raise ParseError("Repeated sign in comparison", op)
             right = self.parse_additive()
             left = BinaryOpNode(
-                operator=op.type,
+                operator=relation,
                 left=left,
                 right=right,
                 line_num=op.line,
@@ -1153,6 +1163,9 @@ class Parser:
                 line_num=token.line,
                 column=token.column
             )
+
+        elif token.type == TokenType.NOT:
+            return self.parse_not()
 
         # Parenthesized expression
         elif token.type == TokenType.LPAREN:
@@ -1375,7 +1388,7 @@ class Parser:
         args: List[ExpressionNode] = []
         trailing_comma = False
         try:
-            self._parse_call_arguments(func_name, args)
+            stray_suffix = self._parse_call_arguments(func_name, args)
         except ParseError as e:
             self._note_partial_call(e, func_name, args)
             raise
@@ -1388,7 +1401,7 @@ class Parser:
         # first one it cannot use. ABS(1,2) and LEFT$(A$) both measured; so
         # were RND() and INKEY$(), where the empty brackets are the error.
         low, high = BUILTIN_ARITY.get(func_name, (None, None))
-        arity_error = None
+        arity_error = len(args) if stray_suffix else None
         if low is not None:
             if len(args) > high:
                 arity_error = high
@@ -1434,8 +1447,15 @@ class Parser:
 
             if self.match(TokenType.COMMA):
                 self.advance()
+            elif (self.defer_syntax_errors and self.match(TokenType.HASH, TokenType.ILLEGAL)
+                  and self.peek() and self.peek().type == TokenType.RPAREN):
+                # A stray suffix after an exponent fails when this call runs.
+                # Earlier PRINT items can still raise their own errors.
+                self.advance()
+                return True
             elif not self.match(TokenType.RPAREN):
                 raise ParseError(f"Expected , or ) in {func_name} function", self.current())
+        return False
 
     def parse_fn_call(self) -> FunctionCallNode:
         """Parse user-defined function call (FN name)"""
@@ -1617,6 +1637,13 @@ class Parser:
             if after_expression:
                 implied_separators.add(len(separators))
                 separators.append(';')
+            if self.match(TokenType.USING):
+                formatted = self.parse_print_using(token, file_number)
+                formatted.prefix = PrintStatementNode(expressions, separators, implied_separators=implied_separators)
+                return formatted
+            if after_expression and self.match(TokenType.HASH, TokenType.ILLEGAL):
+                # Leave a stray suffix for the deferred error after this item.
+                break
             expr = self._parse_print_item()
             expressions.append(expr)
             after_expression = True
@@ -1680,26 +1707,34 @@ class Parser:
         # the semicolon form does. A comma here was a syntax error.
         expressions: List[ExpressionNode] = []
         trailing_separator = False
+        bad_separator = False
 
-        while not self.at_end_of_line() and not self.match(TokenType.COLON) and not self.match(TokenType.ELSE):
-            # Check for separator first (skip it)
+        while not self.at_end_of_statement() and not self.match(TokenType.ELSE):
+            if self.match(TokenType.SEMICOLON, TokenType.COMMA):
+                if not self.defer_syntax_errors:
+                    raise ParseError("Expected a value in PRINT USING", self.current())
+                # Preserve the point of failure so preceding fields still print.
+                bad_separator = True
+                self._syntax_error_statement()
+                break
+            expressions.append(self.parse_expression())
+            trailing_separator = False
             if self.match(TokenType.SEMICOLON, TokenType.COMMA):
                 self.advance()
-                # Check if more expressions follow
-                if self.at_end_of_line() or self.match(TokenType.COLON) or self.match(TokenType.ELSE):
-                    trailing_separator = True
-                    break
-                continue
-
-            # Parse expression
-            expr = self.parse_expression()
-            expressions.append(expr)
+                trailing_separator = True
+            elif not self.at_end_of_statement() and not self.match(TokenType.ELSE):
+                if not self.defer_syntax_errors:
+                    raise ParseError("Expected a separator in PRINT USING", self.current())
+                bad_separator = True
+                self._syntax_error_statement()
+                break
 
         return PrintUsingStatementNode(
             format_string=format_string,
             expressions=expressions,
             file_number=file_number,
             trailing_separator=trailing_separator,
+            bad_separator=bad_separator,
             line_num=print_token.line,
             column=print_token.column
         )
@@ -1951,6 +1986,8 @@ class Parser:
         """Parse RETURN statement"""
         token = self.advance()
 
+        if not self.at_end_of_statement() and not self.match(TokenType.ELSE):
+            raise ParseError("Unexpected operand after RETURN", self.current())
         return ReturnStatementNode(
             line_num=token.line,
             column=token.column
@@ -2109,6 +2146,7 @@ class Parser:
                                             line_num=end_token.line, column=end_token.column)
                     delete_range = (delete_start, delete_end)
 
+        self._require_command_end()
         return ChainStatementNode(
             filename=filename,
             start_line=start_line,
@@ -2118,6 +2156,21 @@ class Parser:
             line_num=token.line,
             column=token.column
         )
+
+    def _require_command_end(self):
+        """Check the rest of a command before it can replace or delete lines."""
+        if not self.at_end_of_statement() and not self.match(TokenType.ELSE):
+            raise ParseError("Unexpected text after command", self.current())
+
+    def _read_run_flag(self):
+        """Read the optional ,R of RUN and LOAD."""
+        if not self.match(TokenType.COMMA):
+            return False
+        self.advance()
+        flag = self.expect(TokenType.IDENTIFIER)
+        if flag.value.upper() != 'R':
+            raise ParseError("Expected R after comma", flag)
+        return True
 
     def parse_run(self) -> RunStatementNode:
         """Parse RUN statement
@@ -2131,10 +2184,11 @@ class Parser:
 
         target = None
 
-        # Check if there's a target (filename or line number)
-        if not self.at_end_of_line() and not self.match(TokenType.COLON):
-            # Parse target expression (could be string filename or line number)
+        if not self.at_end_of_statement() and not self.match(TokenType.ELSE):
             target = self.parse_expression()
+            # ASCII files close all channels even with ,R.
+            self._read_run_flag()
+        self._require_command_end()
 
         return RunStatementNode(
             target=target,
@@ -2154,19 +2208,8 @@ class Parser:
         # Parse filename expression (must be string)
         filename = self.parse_expression()
 
-        # Check for optional ,R flag
-        run_flag = False
-        if self.match(TokenType.COMMA):
-            self.advance()
-            # Expect R identifier
-            if self.match(TokenType.IDENTIFIER):
-                r_token = self.advance()
-                if r_token.value.upper() == 'R':
-                    run_flag = True
-                else:
-                    raise ParseError(f"Expected R after comma in LOAD, got {r_token.value}", r_token)
-            else:
-                raise ParseError("Expected R after comma in LOAD", self.current())
+        run_flag = self._read_run_flag()
+        self._require_command_end()
 
         return LoadStatementNode(
             filename=filename,
@@ -2219,6 +2262,7 @@ class Parser:
         # Parse filename expression (must be string)
         filename = self.parse_expression()
 
+        self._require_command_end()
         return MergeStatementNode(
             filename=filename,
             line_num=token.line,
@@ -2263,53 +2307,27 @@ class Parser:
         )
 
     def parse_delete(self) -> DeleteStatementNode:
-        """Parse DELETE statement
-
-        Syntax:
-            DELETE 40          - Delete single line 40
-            DELETE 40-100      - Delete lines from start to end
-            DELETE -40         - Delete from beginning to end
-            DELETE 40-         - Delete from start to end of program
-        """
+        """Keep an omitted final line distinct from a single-line deletion."""
         token = self.advance()
 
-        # Parse the range: start-end, -end, start-, or just start
-        # We need to parse this specially because minus is used as separator, not operator
-        start = None
-        end = None
+        def endpoint():
+            if not self.match(TokenType.NUMBER):
+                return None
+            number = self.advance()
+            literal = number.literal_text or str(number.value)
+            if literal != '.' and not literal.isdigit():
+                raise ParseError("Expected a line number", number)
+            return NumberNode(value=number.value, literal=literal,
+                              line_num=number.line, column=number.column)
 
-        # Check if starts with minus (DELETE -end)
+        start = endpoint()
         if self.match(TokenType.MINUS):
             self.advance()
-            # Parse just a number (not full expression to avoid operator precedence issues)
-            if self.match(TokenType.NUMBER):
-                end_token = self.advance()
-                end = NumberNode(value=end_token.value, literal=str(end_token.value), line_num=end_token.line, column=end_token.column)
+            end = endpoint()
         else:
-            # Parse start as a number
-            if self.match(TokenType.NUMBER):
-                start_token = self.advance()
-                start = NumberNode(value=start_token.value, literal=str(start_token.value), line_num=start_token.line, column=start_token.column)
-
-                # Check for minus (range)
-                if self.match(TokenType.MINUS):
-                    self.advance()
-                    # Check if there's an end value
-                    if self.match(TokenType.NUMBER):
-                        end_token = self.advance()
-                        end = NumberNode(value=end_token.value, literal=str(end_token.value), line_num=end_token.line, column=end_token.column)
-                    # else: DELETE start- (to end of program, end stays None)
-                else:
-                    # No minus: single line deletion (DELETE 40)
-                    # Set end to same as start
-                    end = NumberNode(value=start_token.value, literal=str(start_token.value), line_num=start_token.line, column=start_token.column)
-
-        return DeleteStatementNode(
-            start=start,
-            end=end,
-            line_num=token.line,
-            column=token.column
-        )
+            end = start
+        self._require_command_end()
+        return DeleteStatementNode(start=start, end=end, line_num=token.line, column=token.column)
 
     def parse_renum(self) -> RenumStatementNode:
         """Parse RENUM statement
@@ -2534,6 +2552,9 @@ class Parser:
 
         # Parse condition
         condition = self.parse_expression()
+
+        if self.match(TokenType.COMMA):
+            self.advance()
 
         # Check for THEN or GOTO
         then_line_number = None
@@ -3278,15 +3299,13 @@ class Parser:
             COMMON variable1, variable2, array1(), string$, ...
 
         The empty parentheses () indicate an array variable (all elements shared).
-        These parentheses are consumed during parsing but not stored in the AST.
-        The resulting CommonStatementNode contains only the variable names (without
-        any indicator of whether they were arrays or scalars). Non-empty parentheses
-        are an error (parser enforces empty parens only).
+        Keep the array marker so a scalar and an array can have the same name.
 
         Examples:
             COMMON A, B, C           - Simple variables
             COMMON X, Y(), NAME$     - Mix of simple var, array, and string
         """
+        after_colon = self.position > 0 and self.peek(-1).type == TokenType.COLON
         token = self.advance()
 
         variables = []
@@ -3308,8 +3327,8 @@ class Parser:
                 if not self.match(TokenType.RPAREN):
                     raise ParseError("COMMON arrays must use empty parentheses () - subscripts not allowed", self.current())
                 self.advance()
+                var_name += '()'
 
-            # Just store the variable name as a string
             variables.append(var_name)
 
             # Check for more variables
@@ -3319,6 +3338,7 @@ class Parser:
                 break
 
         return CommonStatementNode(
+            after_colon=after_colon,
             variables=variables,
             line_num=token.line,
             column=token.column
@@ -3729,6 +3749,7 @@ class Parser:
 
         file_number = None
         prompt = None
+        keep_cursor = False
 
         # Check for # (file input)
         if self.match(TokenType.HASH):
@@ -3739,6 +3760,7 @@ class Parser:
             # LINE INPUT; "prompt"; var$ - the semicolon only keeps the cursor on the line
             if self.match(TokenType.SEMICOLON):
                 self.advance()
+                keep_cursor = True
             # Check for optional prompt string
             if self.match(TokenType.STRING):
                 prompt = StringNode(
@@ -3776,6 +3798,7 @@ class Parser:
         )
 
         return LineInputStatementNode(
+            keep_cursor=keep_cursor,
             file_number=file_number,
             prompt=prompt,
             variable=variable,
@@ -3929,6 +3952,7 @@ class Parser:
         Line numbers (e.g., DATA 100 200): These are tokenized as LINE_NUMBER tokens
         but are converted to strings and included in unquoted string values.
         """
+        after_colon = self.position > 0 and self.peek(-1).type == TokenType.COLON
         token = self.advance()
 
         values: List[ExpressionNode] = []
@@ -4010,6 +4034,7 @@ class Parser:
 
         return DataStatementNode(
             values=values,
+            after_colon=after_colon,
             line_num=token.line,
             column=token.column
         )

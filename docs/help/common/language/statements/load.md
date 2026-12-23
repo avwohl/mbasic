@@ -25,12 +25,12 @@ To load a file from disk into memory.
 
 <filename> is the name that was used when the file was SAVEd. (With CP/M, the default extension .BAS is supplied.)
 
-**File handling:**
-- **LOAD** (without ,R): Closes all open files and deletes all variables and program lines currently in memory before loading
-- **LOAD** with **,R** option: Program is RUN after loading, and all open data files are **kept open** for program chaining
-- Compare with **MERGE**: Never closes files (see [MERGE](merge.md))
+`LOAD` replaces the current program and clears its variables. Add `,R` to start the new program.
+Text programs close the open data files in both cases.
+The original interpreter can keep files open with `,R` for a tokenized program.
 
-The ,R option allows chaining several programs (or segments of the same program) while passing information between them using disk data files.
+The Python CLI accepts text programs. A missing file or an unsupported binary header leaves the old program intact.
+If the reader stops at a bad line in a text file, it keeps the lines before the error.
 
 ## Example
 

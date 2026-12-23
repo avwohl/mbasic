@@ -37,7 +37,7 @@ def moves_cursor(ch: str) -> bool:
     return ch >= ' '
 
 
-def wrap_text(col: int, width: int, text: str, whole_item: bool = True):
+def wrap_text(col: int, width: int, text: str, whole_item: bool = True, newline: str = '\n'):
     """Lay out text for a line of the given width, starting at column col.
 
     Returns (text_with_newlines_added, new_col). MBASIC wraps lazily: a line
@@ -49,14 +49,14 @@ def wrap_text(col: int, width: int, text: str, whole_item: bool = True):
     """
     out = []
     if whole_item and col > 0 and col + len(text) > width:
-        out.append('\n')
+        out.append(newline)
         col = 0
     for ch in text:
         # The binary tests for equal, not for beyond: a width of 0 (which
         # WIDTH 0 sets) wraps only at column 0, once, before the first
         # character of a line.
         if moves_cursor(ch) and (col >= width if width else col == 0):
-            out.append('\n')
+            out.append(newline)
             col = 0
         out.append(ch)
         col = advance_column(col, ch)

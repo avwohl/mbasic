@@ -172,6 +172,8 @@ class PrintUsingStatementNode:
     trailing_separator: bool = False
     line_num: int = 0
     column: int = 0
+    prefix: Optional[PrintStatementNode] = None
+    bad_separator: bool = False
 
 
 @dataclass
@@ -466,6 +468,7 @@ class DataStatementNode:
     values: List['ExpressionNode']
     line_num: int = 0
     column: int = 0
+    after_colon: bool = False
 
 
 @dataclass
@@ -756,10 +759,10 @@ class DeleteStatementNode:
     Syntax:
         DELETE start-end   - Delete lines from start to end
         DELETE -end        - Delete from beginning to end
-        DELETE start-      - Delete from start to end of program
+        DELETE start-      - Missing upper endpoint, error 5
     """
     start: 'ExpressionNode'  # Start line number (or None for beginning)
-    end: 'ExpressionNode'    # End line number (or None for end)
+    end: 'ExpressionNode'    # None if the final line was omitted
     line_num: int = 0
     column: int = 0
 
@@ -1150,11 +1153,12 @@ class CommonStatementNode:
 
     Variables listed in COMMON are passed to CHAINed programs
     (unless ALL option is used, which passes all variables).
-    Variable order and type matter, not names.
+    A name with () identifies an array.
     """
-    variables: List[str]  # List of variable names
+    variables: List[str]
     line_num: int = 0
     column: int = 0
+    after_colon: bool = False
 
 
 @dataclass
@@ -1211,6 +1215,7 @@ class LineInputStatementNode:
     variable: 'VariableNode'
     line_num: int = 0
     column: int = 0
+    keep_cursor: bool = False
 
 
 @dataclass

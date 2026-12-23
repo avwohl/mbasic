@@ -22,11 +22,11 @@ import traceback
 from pathlib import Path
 from src.line_number_split import normalize_line_number
 from src.lexer import tokenize, Lexer
+from src.tokens import TokenType
 from src.parser import Parser
 from src.runtime import Runtime
 from src.deftypes import make_dynamic
-from src.interpreter import (Interpreter, ChainException, BreakException,
-                            MBasicError)
+from src.interpreter import Interpreter, BreakException, MBasicError
 import src.ast_nodes as ast_nodes
 from src.input_sanitizer import sanitize_and_clear_parity
 from src.iohandler.console import input_without_history
@@ -230,6 +230,8 @@ class InteractiveMode:
         # (These are now properties that return references to program manager's dictionaries)
         self.current_file = None  # Maintained for compatibility
 
+        self.current_line = 0
+        self.auto_increment = None
         self.runtime = None  # Persistent runtime for immediate mode
         self.interpreter = None  # Persistent interpreter
         self.program_runtime = None  # Runtime for RUN (preserved for CONT)
@@ -301,6 +303,10 @@ class InteractiveMode:
                 if basic_line_num is not None:
                     print(f"  {line_text}")
 
+        if line_node:
+            self.current_line = line_node.line_number
+            if len(line_text) > 255:
+                print("This line exceeds 255 characters. LOAD will stop at this line.")
         return line_node
 
     def clear_execution_state(self):
@@ -566,6 +572,7 @@ class InteractiveMode:
             if not rest:
                 # Delete line
                 if line_num in self.lines:
+                    self.current_line = line_num
                     del self.lines[line_num]
                     del self.line_asts[line_num]
                     # Clear execution state since line edits invalidate GOSUB/FOR stacks
@@ -608,7 +615,7 @@ class InteractiveMode:
             self.cmd_auto(args)
         elif command == "EDIT":
             self.cmd_edit(args)
-        elif command == "HELP":
+        elif command == "HELP" and not args.startswith(("=", "(", "[")):
             self.cmd_help(args)
         elif cmd_stripped.upper().startswith("RENUM") and not (
                 cmd_stripped[5:6].isalpha() or cmd_stripped[5:6] == '$'):
@@ -636,74 +643,34 @@ class InteractiveMode:
         from src.parser import TypeInfo
         return any(t != TypeInfo.SINGLE for t in self.def_type_map.values())
 
-    def cmd_run(self, start_line=None):
+    def cmd_run(self, start_line=None, chain_state=None):
         """RUN - Execute the program
 
         Args:
             start_line: Optional line number to start execution at (for RUN line_number)
         """
-        if not self.lines:
-            # RUN with nothing loaded is not an error on the binary - it just
-            # returns to the prompt. RUN <line> is, because the line is not
-            # there: "Undefined line number".
-            if start_line is not None:
-                print(format_error_message(UNDEFINED_LINE_NUMBER))
-            return
+        runtime = self.program_runtime
+        if self.program_interpreter and self.program_interpreter.executing_program:
+            self.cont_invalid = False
+            self.program_interpreter.restart_program(self.program, start_line, chain_state)
+
+        if start_line is not None and start_line not in self.line_asts:
+            raise MBasicError(UNDEFINED_LINE_NUMBER)
+        self.cont_invalid = False
 
         try:
-            # Execute using line ASTs directly (new style)
-            # Runtime will reference self.line_asts which is mutable
-            # Pass line text map for better error messages
             from resource_limits import create_unlimited_limits
+            previous = runtime or self.runtime
+            if previous:
+                previous.close_files(ignore_errors=True)
             runtime = Runtime(self.line_asts, self.lines)
             runtime.dynamic_types = self._def_types_typed()
             interpreter = Interpreter(runtime, self.io, limits=create_unlimited_limits(), file_io=self.file_io)
-            # Pass reference to interactive mode so statements like LIST can access the line editor
             interpreter.interactive_mode = self
-
-            # Save runtime for CONT
             self.program_runtime = runtime
-            self.cont_invalid = False
             self.program_interpreter = interpreter
-
-            # If start_line is specified, we need to handle it specially
-            # because interpreter.run() calls start() which calls setup() which resets PC
-            if start_line is not None:
-                from src.pc import PC
-                # Verify the line exists
-                if start_line not in self.line_asts:
-                    print(format_error_message(UNDEFINED_LINE_NUMBER))
-                    return
-
-                # Clear variables (RUN line_number clears variables per MBASIC spec)
-                runtime.clear_variables()
-
-                # Start the interpreter (which calls setup() and resets PC to first line)
-                state = interpreter.start()
-                if state.error_info:
-                    raise MBasicError(state.error_info.error_code)
-
-                # NOW set PC to the target line (after setup has built the statement table)
-                runtime.pc = PC.from_line(start_line)
-
-                # Run the tick loop manually (same as interpreter.run())
-                while runtime.pc.is_running() and not state.error_info:
-                    state = interpreter.tick(mode='run', max_statements=10000)
-
-                    # Handle input synchronously for CLI
-                    if state.input_prompt is not None:
-                        try:
-                            value = interpreter.read_input_line()
-                            state = interpreter.provide_input(value)
-                        except KeyboardInterrupt:
-                            interpreter.break_at_input()
-                            return
-                        except EOFError:
-                            self.io.output("")
-                            return
-            else:
-                # Normal RUN without line number - just call interpreter.run()
-                interpreter.run()
+            runtime.chain_start_line = start_line
+            interpreter.run(chain_state=chain_state)
 
         except Exception as e:
             self._end_partial_line()
@@ -841,10 +808,12 @@ class InteractiveMode:
                 continue
 
             print(self.lines[line_num])
+            self.current_line = line_num
 
     def cmd_new(self):
         """NEW - Clear program"""
         self.program.clear()
+        self.current_line = 0
         self.current_file = None
         # Clear execution stacks (GOSUB/FOR/STOP state) when program is cleared
         # Note: program_runtime object persists, only its stacks are cleared
@@ -860,6 +829,7 @@ class InteractiveMode:
             filename = _with_default_extension(filename)
 
             self.program.save_to_file(filename)
+            self.current_line = max(self.lines, default=0)
             self.current_file = filename
             print(f"Saved to {filename}")
 
@@ -891,12 +861,21 @@ class InteractiveMode:
         """LOAD "filename" - Load program from file"""
         filename = _usable_filename(filename)
         if filename is None:
-            return
+            return True
 
         try:
             filename = _with_default_extension(filename)
 
             success, errors = self.program.load_from_file(filename)
+            self.current_line = next(reversed(self.lines), 0)
+            self.clear_execution_state()
+            runtime = self.program_runtime or self.runtime
+            if runtime:
+                runtime.close_files(ignore_errors=True)
+                runtime.clear_variables()
+                runtime.clear_arrays()
+                runtime.def_table.reset()
+                runtime.user_functions.clear()
 
             # "Overflow" for each literal such as 1E39, printed while the
             # file is read, so before the "Loaded" line
@@ -920,11 +899,10 @@ class InteractiveMode:
                 print(f"Loaded from {filename}")
             else:
                 print(f"Failed to load program: {filename}")
+                return True
 
         except FileNotFoundError:
-            print(format_error_message(FILE_NOT_FOUND))
-        except Exception as e:
-            print(message_for(e))
+            raise MBasicError(FILE_NOT_FOUND) from None
 
     def cmd_merge(self, filename, quiet=False, from_program=False):
         """MERGE "filename" - Merge program from file into current program
@@ -946,7 +924,7 @@ class InteractiveMode:
             return
 
         try:
-            # Use ProgramManager's merge_from_file
+            filename = _with_default_extension(filename)
             success, errors, lines_added, lines_replaced = self.program.merge_from_file(filename)
 
             for notice in self.program.take_notices():
@@ -977,6 +955,8 @@ class InteractiveMode:
                         line_ast = self.program.line_asts[line_num]
                         self.program_runtime.statement_table.replace_line(line_num, line_ast)
 
+                if not from_program:
+                    self.clear_execution_state()
                 if not quiet:
                     print(f"Merged from {filename}")
                     print(f"{lines_added} line(s) added, {lines_replaced} line(s) replaced")
@@ -989,8 +969,6 @@ class InteractiveMode:
             # the failure and then carried on to the next line. The real binary
             # stops. Raising also lets ON ERROR trap it, which it should.
             raise RuntimeError(f"File not found: {filename}") from None
-        except Exception as e:
-            print(message_for(e))
 
     def cmd_chain(self, filename, start_line=None, merge=False, all_flag=False, delete_range=None):
         """CHAIN [MERGE] filename$ [, [line_number] [, ALL] [, DELETE range]]
@@ -1005,7 +983,7 @@ class InteractiveMode:
         statement then stops the running program.
 
         Raises ChainException when called during program execution to signal the interpreter's
-        run() loop to restart with the new program. This avoids recursive run() calls.
+        tick loop to start the new program.
         When called from command line (not during execution), runs the program directly.
         """
         filename = _usable_filename(filename)
@@ -1015,33 +993,10 @@ class InteractiveMode:
         try:
             filename = _with_default_extension(filename)
 
-            # Save variables based on CHAIN options (measured on the binary):
-            # - ALL: passes all variables to the chained program
-            # - Neither: passes only COMMON variables (resolves type suffixes
-            #   if needed). This holds for CHAIN MERGE too: without ALL the
-            #   merged program starts with cleared variables.
-            saved_variables = None
-            if self.program_runtime:
-                if all_flag:
-                    # Save all variables
-                    saved_variables = self.program_runtime.get_all_variables()
-                elif self.program_runtime.common_vars:
-                    # Save only COMMON variables (in order declared)
-                    saved_variables = {}
-                    for var_name in self.program_runtime.common_vars:
-                        # Resolve type suffix and save first matching variable
-                        found = False
-                        for suffix in ['%', '$', '!', '#', '']:
-                            full_name = var_name + suffix
-                            if self.program_runtime.variable_exists(full_name):
-                                saved_variables[full_name] = self.program_runtime.get_variable_raw(full_name)
-                                found = True
-                                break
-                        # Skip uninitialized variables
-
-            # MBASIC opens the file first: a missing file leaves the old
-            # program untouched (the error is trappable by ON ERROR).
-            open(filename, 'r').close()
+            with open(filename, 'r') as stream:
+                self.program.check_program_format(stream)
+            runtime = self.program_runtime or self.runtime
+            saved = runtime.chain_state(all_flag, merge, self.line_asts) if runtime else None
 
             # DELETE range: MBASIC deletes these lines of the old program
             # before it merges the file (even the CHAIN line itself). It is an
@@ -1053,11 +1008,7 @@ class InteractiveMode:
                 end_line_del = int(getattr(end_expr, 'value', end_expr))
                 if start_line_del not in self.lines or end_line_del not in self.lines:
                     raise _ChainIllegalCall("Illegal function call")
-                for ln in [ln for ln in self.lines.keys()
-                           if start_line_del <= ln <= end_line_del]:
-                    del self.lines[ln]
-                    if ln in self.line_asts:
-                        del self.line_asts[ln]
+                self.program.delete_range(start_line_del, end_line_del)
 
             # Load or merge program with the loader LOAD and MERGE use, so that
             # a bad file line stops the read as in MBASIC: a line over 255
@@ -1078,6 +1029,7 @@ class InteractiveMode:
             for _line_num, error in errors:
                 print(error)
 
+            self.current_line = next(reversed(self.lines), 0)
             # A starting line that the new program does not have is an
             # error that MBASIC prints bare, after it loaded the program.
             if start_line is not None and start_line not in self.line_asts:
@@ -1085,98 +1037,16 @@ class InteractiveMode:
                 self.cont_invalid = True
                 return True
 
-            # CHAIN: Reuse existing runtime/interpreter to preserve UI references
-            # Clear execution state (GOSUB stack, FOR loops, etc.) but keep variables based on options
-            if self.program_runtime and self.program_interpreter:
-                # Reuse existing objects
-                runtime = self.program_runtime
-                interpreter = self.program_interpreter
-
-                # Reset runtime with new program (clears stacks, DATA, files, etc.)
-                runtime.reset_for_run(self.line_asts, self.lines)
-
-                # Restore variables if saved (after reset which cleared them)
-                if saved_variables:
-                    runtime.update_variables(saved_variables)
-
-                # Preserve COMMON variable list
-                if runtime.common_vars:
-                    # Keep the existing common_vars list
-                    pass
-
-                # Set starting line if specified (applied by Interpreter.start)
-                if start_line is not None:
-                    runtime.chain_start_line = start_line
-
-                # Raise ChainException to signal run() loop to restart with new program
-                # This avoids recursive run() calls
-                raise ChainException()
-            else:
-                # First time running (from command line, not during execution) - create new objects
-                from resource_limits import create_unlimited_limits
-                runtime = Runtime(self.line_asts, self.lines)
-                runtime.dynamic_types = self._def_types_typed()
-                interpreter = Interpreter(runtime, self.io, limits=create_unlimited_limits(), file_io=self.file_io)
-                interpreter.interactive_mode = self
-
-                # Restore variables if saved
-                if saved_variables:
-                    runtime.update_variables(saved_variables)
-
-                # Preserve COMMON variable list from previous runtime
-                if self.program_runtime and self.program_runtime.common_vars:
-                    runtime.common_vars = list(self.program_runtime.common_vars)
-
-                # Save runtime for CONT
-                self.program_runtime = runtime
-                self.program_interpreter = interpreter
-
-                # Set starting line if specified (applied by Interpreter.start)
-                if start_line is not None:
-                    runtime.chain_start_line = start_line
-
-                # Run the program (only for first-time from command line)
-                interpreter.run()
-
+            self.cmd_run(start_line, chain_state=saved)
         except FileNotFoundError:
-            # See cmd_merge: printing let the program run on past a failed CHAIN.
-            raise RuntimeError(f"File not found: {filename}") from None
-        except (ChainException, _ChainIllegalCall):
-            # Re-raise ChainException so it can be caught by interpreter.run() loop
-            raise
-        except Exception as e:
-            print_error(e, self.program_runtime if hasattr(self, 'program_runtime') else None)
+            raise MBasicError(FILE_NOT_FOUND) from None
 
     def cmd_delete(self, args):
-        """DELETE - Delete line or range of lines.
-
-        Delegates to ui_helpers.delete_lines_from_program() which handles:
-        - Parsing the delete range syntax
-        - Removing lines from program manager
-        - Updating runtime statement table if program is loaded
-        - Returns list of deleted line numbers (not used by this command)
-
-        Error handling: ValueError is caught and displayed with "?" prefix,
-        all other exceptions are converted to "?Syntax error".
-
-        Syntax:
-            DELETE 40       - Delete single line 40
-            DELETE 40-100   - Delete lines 40 through 100 (inclusive)
-            DELETE -40      - Delete all lines up to and including 40
-            DELETE 40-      - Delete from line 40 to end of program
-
-        Raises:
-            ValueError: Invalid syntax or line range
-        """
+        """Delete a validated range. A running program can trap a bad range."""
         from src.ui.ui_helpers import delete_lines_from_program
 
-        try:
-            # delete_lines_from_program returns list of deleted line numbers (not used here)
-            delete_lines_from_program(self, args, self.program_runtime)
-        except ValueError as e:
-            print(message_for(e))
-        except Exception as e:
-            print(format_error_message(SYNTAX_ERROR))
+        delete_lines_from_program(self, args, self.program_runtime)
+        self.clear_execution_state()
 
     def cmd_renum(self, args):
         """RENUM [new_start][,[old_start][,increment]] - Renumber program lines and update references
@@ -1274,20 +1144,15 @@ class InteractiveMode:
         - A: Abort and restart
         - <CR>: End and save
 
-        Not yet implemented: Count prefixes ([n]D, [n]C) and search commands ([n]S, [n]K).
-
-        INTENTIONAL MBASIC-COMPATIBLE BEHAVIOR: When digits are entered, they silently do nothing
-        (no output, no cursor movement, no error). This matches MBASIC 5.21 behavior where digits
-        are reserved for count prefixes (e.g., "3D" = delete 3 chars). Implementation: digits fall
-        through the command checks without matching any elif branch. Future enhancement will add
-        explicit digit parsing to accumulate count prefixes for commands like [n]D, [n]C, [n]S.
+        A count repeats a movement or a change. S searches for the next
+        occurrence of a character. K deletes up to that character.
         """
         if not args or not args.strip():
             print(format_error_message(SYNTAX_ERROR))
             return
 
         try:
-            line_num = int(args.strip())
+            line_num = self.current_line if args.strip() == '.' else int(args.strip())
         except ValueError:
             print(format_error_message(SYNTAX_ERROR))
             return
@@ -1298,6 +1163,7 @@ class InteractiveMode:
             return
 
         # Get the current line text (without line number prefix)
+        self.current_line = line_num
         current_line = self.lines[line_num]
         import re
         match = re.match(r'^\d+\s*', current_line)
@@ -1325,6 +1191,14 @@ class InteractiveMode:
                     print()
                     return
 
+                count = 0
+                while ch and ch.isdigit():
+                    count = min(65535, count * 10 + int(ch))
+                    ch = self._read_char()
+                if not ch:
+                    return
+                count = count or 1
+
                 # Handle edit commands
                 if ch == '\r' or ch == '\n':
                     # CR: Save changes and exit
@@ -1333,42 +1207,51 @@ class InteractiveMode:
                     new_text += text[cursor:]
                     break
 
-                elif ch == ' ':
-                    # Space: Move cursor right and print character
-                    if cursor < len(text):
-                        print(text[cursor], end='', flush=True)
-                        new_text += text[cursor]
-                        cursor += 1
+                elif ch in ('\b', '\x7f'):
+                    back = min(count, len(new_text))
+                    if back:
+                        text = new_text[-back:] + text[cursor:]
+                        new_text = new_text[:-back]
+                        cursor = 0
+                        print('\b' * back, end='', flush=True)
 
-                elif ch.upper() == 'D':
-                    # Delete: Delete character at cursor
-                    if cursor < len(text):
-                        print(f"\\{text[cursor]}\\", end='', flush=True)
-                        cursor += 1
+                elif ch.upper() in (' ', 'D', 'S', 'K'):
+                    end = min(cursor + count, len(text))
+                    if ch.upper() in ('S', 'K'):
+                        target = self._read_char()
+                        if not target:
+                            return
+                        end = cursor
+                        for _ in range(count):
+                            end = text.find(target, end + 1)
+                            if end < 0:
+                                end = len(text)
+                                break
+                    part = text[cursor:end]
+                    if ch.upper() in ('D', 'K'):
+                        if part:
+                            print(f"\\{part}\\", end='', flush=True)
+                    else:
+                        print(part, end='', flush=True)
+                        new_text += part
+                    cursor = end
 
-                elif ch.upper() == 'I':
-                    # Insert: Insert text at cursor
-                    insert_text = self._read_until_escape()
+                elif ch.upper() in ('I', 'X', 'H'):
+                    if ch.upper() == 'X':
+                        new_text += text[cursor:]
+                        print(text[cursor:], end='', flush=True)
+                    if ch.upper() != 'I':
+                        cursor = len(text)
+                    insert_text, accept = self._read_until_escape()
                     print(insert_text, end='', flush=True)
                     new_text += insert_text
-
-                elif ch.upper() == 'X':
-                    # Extend: Go to end and insert
-                    new_text += text[cursor:]
-                    cursor = len(text)
-                    insert_text = self._read_until_escape()
-                    print(insert_text, end='', flush=True)
-                    new_text += insert_text
-
-                elif ch.upper() == 'H':
-                    # H: Delete to end and insert
-                    cursor = len(text)
-                    insert_text = self._read_until_escape()
-                    print(insert_text, end='', flush=True)
-                    new_text += insert_text
+                    if accept:
+                        print(text[cursor:])
+                        new_text += text[cursor:]
+                        break
 
                 elif ch.upper() == 'E':
-                    # E: End without printing rest
+                    new_text += text[cursor:]
                     print()
                     break
 
@@ -1378,8 +1261,9 @@ class InteractiveMode:
                     return
 
                 elif ch.upper() == 'L':
-                    # L: List rest and go to start
+                    # L keeps the edits when it returns to the start.
                     print(text[cursor:])
+                    text = new_text + text[cursor:]
                     cursor = 0
                     new_text = ""
                     print(f"{line_num} ", end="", flush=True)
@@ -1393,13 +1277,13 @@ class InteractiveMode:
                     print(f"{line_num} ", end="", flush=True)
 
                 elif ch.upper() == 'C':
-                    # C: Change next character
-                    if cursor < len(text):
+                    for _ in range(min(count, len(text) - cursor)):
                         replacement = self._read_char()
-                        if replacement:
-                            print(replacement, end='', flush=True)
-                            new_text += replacement
-                            cursor += 1
+                        if not replacement:
+                            return
+                        print(replacement, end='', flush=True)
+                        new_text += replacement
+                        cursor += 1
 
             # Update the line with new text
             full_line = str(line_num) + " " + new_text
@@ -1525,6 +1409,8 @@ class InteractiveMode:
         result = ""
         while True:
             ch = self._read_char()
+            if ch in ('\n', '\r'):
+                return result, True
             if ch is None or ch == '\x1b' or ch == '$':  # ESC or $
                 break
             elif ch == '\x7f' or ch == '\x08':  # DEL or Backspace
@@ -1533,7 +1419,7 @@ class InteractiveMode:
                     print('\b \b', end='', flush=True)
             else:
                 result += ch
-        return result
+        return result, False
 
     def cmd_auto(self, args):
         """AUTO [start][,increment] - Automatic line numbering mode
@@ -1553,7 +1439,7 @@ class InteractiveMode:
             # Handle "AUTO start" or "AUTO start,increment"
             if parts[0].strip():
                 try:
-                    start = int(parts[0].strip())
+                    start = self.current_line if parts[0].strip() == '.' else int(parts[0].strip())
                 except ValueError:
                     print(format_error_message(SYNTAX_ERROR))
                     return
@@ -1564,6 +1450,10 @@ class InteractiveMode:
                 except ValueError:
                     print(format_error_message(SYNTAX_ERROR))
                     return
+
+            elif len(parts) > 1 and self.auto_increment is not None:
+                increment = self.auto_increment
+        self.auto_increment = increment
 
         # Enter AUTO mode
         current_line = start
@@ -1598,14 +1488,7 @@ class InteractiveMode:
                 # Add the line with its number
                 full_line = str(current_line) + " " + line_text.strip()
 
-                # Parse and store AST
-                line_ast = self.parse_single_line(full_line)
-                if line_ast:
-                    self.lines[current_line] = full_line
-                    self.line_asts[current_line] = line_ast
-                    # Update runtime's statement_table if program is running
-                    if self.program_runtime:
-                        self.program_runtime.statement_table.replace_line(current_line, line_ast)
+                self.process_line(full_line)
 
                 # Move to next line number
                 current_line += increment
@@ -1708,6 +1591,12 @@ class InteractiveMode:
         try:
             # A bad statement fails with Syntax error when it runs, as in a numbered line
             tokens = list(Lexer(program_text, defer_errors=True).tokenize())
+            if len(tokens) > 1 and tokens[1].type in (TokenType.LIST, TokenType.DELETE):
+                for token in tokens[2:]:
+                    if token.type not in (TokenType.NUMBER, TokenType.MINUS):
+                        break
+                    if token.literal_text == '.':
+                        token.value = self.current_line
             parser = Parser(tokens, self.def_type_map, source=program_text,
                             defer_syntax_errors=True)
             ast = parser.parse()
@@ -1757,6 +1646,9 @@ class InteractiveMode:
                     if type(stmt).__name__ == 'ContStatementNode':
                         resumed = True
                     interpreter.execute_statement(stmt)
+                    if isinstance(stmt, (ast_nodes.RunStatementNode, ast_nodes.LoadStatementNode,
+                                         ast_nodes.ChainStatementNode, ast_nodes.DeleteStatementNode)):
+                        break
 
                 # Restore previous PC to maintain stopped program position
                 # This reverts any GOTO/GOSUB PC changes from above execution.

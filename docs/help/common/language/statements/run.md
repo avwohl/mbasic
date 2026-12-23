@@ -14,7 +14,7 @@ related: ['load', 'chain', 'goto']
 
 ```basic
 RUN [line number]
-RUN "filename"
+RUN "filename"[,R]
 ```
 
 **Versions:** 8K, Extended, Disk
@@ -31,7 +31,9 @@ The RUN statement has several forms:
 
 **RUN line-number** - Executes the current program starting at the specified line number. All variables are cleared and files are closed.
 
-**RUN "filename"** - (Disk BASIC only) Loads the specified program file from disk and executes it. The current program is replaced and all variables are cleared.
+`RUN "filename"` loads and starts a new program. An open error leaves the current program in memory and stops the command.
+An `ON ERROR` handler can catch a missing file.
+For text files, `RUN "filename",R` has the same effect. Both forms close data files.
 
 When RUN is executed:
 - All variables are reset to zero or empty strings

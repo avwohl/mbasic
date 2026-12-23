@@ -6,6 +6,7 @@ Executes BASIC programs from AST.
 
 import copy
 import itertools
+import os
 import re
 import sys
 import signal
@@ -157,7 +158,7 @@ class RecordStream:
         self.on_change = on_change
 
     def write(self, text):
-        data = text.replace('\n', '\r\n').encode('latin-1', 'replace')
+        data = text.encode('latin-1', 'replace')
         buf = self.info['buffer']
         cur = self.info.get('cursor', 0)
         part = data[:max(0, len(buf) - cur)]
@@ -216,7 +217,7 @@ _INTEGER_BINARY_OPS = frozenset((
 # The operators a pair of strings may use: concatenation and comparison.
 _STRING_BINARY_OPS = frozenset((
     TokenType.PLUS, TokenType.EQUAL, TokenType.NOT_EQUAL, TokenType.LESS_THAN,
-    TokenType.GREATER_THAN, TokenType.LESS_EQUAL, TokenType.GREATER_EQUAL))
+    TokenType.GREATER_THAN, TokenType.LESS_EQUAL, TokenType.GREATER_EQUAL, TokenType.ANY_RELATION))
 
 
 class BreakException(Exception):
@@ -225,7 +226,7 @@ class BreakException(Exception):
 
 
 class ChainException(Exception):
-    """Raised by CHAIN to signal program change - caught by run() to restart execution"""
+    """A new program is ready for the next tick."""
     pass
 
 
@@ -409,7 +410,7 @@ class Interpreter:
         # because the curses UI assigns interpreter.io after construction
         # (src/ui/curses_ui.py), and a builtin holding the handler it was built
         # with would go on reading the one being replaced.
-        self.builtins = BuiltinFunctions(runtime, io_provider=lambda: self.io)
+        self.builtins = BuiltinFunctions(runtime, io_provider=lambda: self.io, file_stream=self._file_stream)
 
         # Filesystem provider (defaults to real filesystem if not provided)
         if filesystem_provider is None:
@@ -446,7 +447,9 @@ class Interpreter:
         # statement on the one backend that needs it.
         self._statement_attempt = None
 
-        # Execution state for tick-based execution
+        # An immediate command can share a runtime with a stopped program.
+        # Line zero is also a valid program line.
+        self.executing_program = False
         self.state = InterpreterState(_interpreter=self)
 
     @staticmethod
@@ -748,12 +751,25 @@ class Interpreter:
                     import sys
                     if mode in ('step_statement', 'step_line'):
                         print(f"DEBUG tick: Executing statement at {pc}: {type(stmt).__name__}", file=sys.stderr)
-                    self.execute_statement(stmt)
+                    self.executing_program = True
+                    try:
+                        self.execute_statement(stmt)
+                    finally:
+                        self.executing_program = False
                     statements_in_tick += 1
                     self.state.statements_executed += 1
                     if deferring:
                         # Finished: what it changed, it meant to change.
                         self.runtime.statement_attempt = None
+
+                except ChainException:
+                    # RUN or CHAIN has set up a new program. Discard the old
+                    # statement and any pending handler before the next tick.
+                    self.runtime.statement_attempt = None
+                    self._sticky_erl = None
+                    self.state = InterpreterState(_interpreter=self)
+                    self.state.is_first_line = True
+                    return self.state
 
                 except KeyInputPending:
                     # INKEY$/INPUT$ on a handler that cannot wait without
@@ -1007,53 +1023,35 @@ class Interpreter:
     # Legacy Execution Methods (kept for backward compatibility)
     # ========================================================================
 
-    def run(self):
-        """Execute the program from start to finish (CLI-compatible wrapper).
+    def run(self, chain_state=None):
+        """Run the program and handle console input synchronously."""
+        state = self.start()
+        if chain_state is not None and not state.error_info:
+            self.runtime.restore_chain_state(chain_state)
+        if state.error_info:
+            raise MBasicError(state.error_info.error_code)
 
-        This wraps the new tick-based API with synchronous input handling
-        for backward compatibility with CLI usage.
+        # Run until done
+        while self.runtime.pc.is_running() and not state.error_info:
+            state = self.tick(mode='run', max_statements=10000)
 
-        Catches ChainException to restart execution with new program after CHAIN.
-        """
-        # Outer loop to handle CHAIN - restart execution when ChainException is raised
-        while True:
-            try:
-                # Start execution
-                state = self.start()
+            # Handle input synchronously for CLI
+            if state.input_prompt is not None:
+                # Synchronous input for CLI
+                try:
+                    value = self.read_input_line()
+                    state = self.provide_input(value)
+                except KeyboardInterrupt:
+                    # User pressed Ctrl+C during input
+                    self.break_at_input()
+                    return
+                except EOFError:
+                    self.io.output("")
+                    return
 
-                if state.error_info:
-                    raise MBasicError(state.error_info.error_code)
-
-                # Run until done
-                while self.runtime.pc.is_running() and not state.error_info:
-                    state = self.tick(mode='run', max_statements=10000)
-
-                    # Handle input synchronously for CLI
-                    if state.input_prompt is not None:
-                        # Synchronous input for CLI
-                        try:
-                            value = self.read_input_line()
-                            state = self.provide_input(value)
-                        except KeyboardInterrupt:
-                            # User pressed Ctrl+C during input
-                            self.break_at_input()
-                            return
-                        except EOFError:
-                            self.io.output("")
-                            return
-
-                # Handle final errors
-                if state.error_info:
-                    raise MBasicError(state.error_info.error_code)
-
-                # Normal completion - exit the outer loop
-                break
-
-            except ChainException:
-                # CHAIN was called - restart execution with new program
-                # The runtime has already been reset by cmd_chain()
-                continue
-
+        # Handle final errors
+        if state.error_info:
+            raise MBasicError(state.error_info.error_code)
 
     # OLD EXECUTION METHODS REMOVED (version 1.0.299)
     # Note: The project has an internal implementation version (tracked in src/version.py)
@@ -1424,11 +1422,14 @@ class Interpreter:
         PRINT without a final ';' always did.
         """
         if file_handle:
-            file_handle.write(text)
+            if file_info.get('binary_output'):
+                file_handle.write(text.encode('latin-1', 'replace'))
+            else:
+                file_handle.write(text)
             file_handle.flush()
             file_info['col'] = advance_column(file_info.get('col', 0), text)
             # the size the text has in a CP/M file, where a line ends in CR LF (for LOC)
-            file_info['cpm_bytes'] = file_info.get('cpm_bytes', 0) + len(text) + text.count('\n')
+            file_info['cpm_bytes'] = file_info.get('cpm_bytes', 0) + len(text) + text.count('\n') - text.count('\r\n')
             return
         if text.endswith('\n'):
             self.io.output(text[:-1])
@@ -1439,6 +1440,12 @@ class Interpreter:
                 getattr(self, '_fallback_column', 0), text)
 
     def execute_print(self, stmt):
+        self._print_items(stmt, stmt, None)
+
+    def execute_printusing(self, stmt):
+        self._print_items(stmt, stmt.prefix, stmt)
+
+    def _print_items(self, stmt, plain, using):
         """Execute PRINT statement - print to screen or file
 
         The line is laid out from the real cursor column, which earlier
@@ -1458,6 +1465,7 @@ class Interpreter:
             file_info = None
             file_handle = None
 
+        newline = file_info.get('newline', '\n') if file_info else '\n'
         width = self._output_width(file_info)
         # A screen of width 255 is infinite: nothing wraps (files do wrap)
         infinite = file_info is None and width >= INFINITE
@@ -1482,33 +1490,34 @@ class Interpreter:
                 self._send_output(file_info, file_handle, ''.join(pieces))
                 del pieces[:]
 
+        def evaluate(expr):
+            nonlocal col, resync
+            if file_info is None:
+                self.builtins.print_column = min(col, top)
+            value = self.evaluate_expression(expr)
+            if resync:
+                resync = False
+                col = min(self._output_column(file_info), top)
+            return value
+
         retry = False
         self._print_flush = flush if file_info is None else None
         try:
-            for i, expr in enumerate(stmt.expressions):
+            for i, expr in enumerate(plain.expressions if plain else ()):
                 col = min(col, top)
-                # Each item is evaluated when its turn comes, so POS(0) sees
-                # the text of the items before it.
-                if file_info is None:
-                    self.builtins.print_column = col
-                value = self.evaluate_expression(expr)
-                if resync:
-                    # An Overflow or Division by zero message was printed
-                    resync = False
-                    col = min(self._output_column(file_info), top)
-
+                value = evaluate(expr)
                 if isinstance(value, TabMarker):
                     # TAB(n): column n (1-based); a cursor already past it
                     # starts a new line first.
                     target = tab_target(value.column, width, infinite)
                     if col > target:
-                        put('\n')
+                        put(newline)
                     put(' ' * (target - col))
                 elif isinstance(value, SpcMarker):
                     # SPC(n): n spaces; the count wraps at the width
                     text, new_col = wrap_text(
                         col, wrap_width,
-                        ' ' * spc_count(value.count, width, infinite), False)
+                        ' ' * spc_count(value.count, width, infinite), False, newline)
                     pieces.append(text)
                     col = new_col
                 else:
@@ -1528,13 +1537,13 @@ class Interpreter:
                     # On the screen an item that does not fit goes whole to
                     # the next line; a file splits it at the width.
                     text, new_col = wrap_text(
-                        col, wrap_width, text, file_info is None)
+                        col, wrap_width, text, file_info is None, newline)
                     pieces.append(text)
                     col = new_col
 
                 col = min(col, top)
-                if i < len(stmt.separators):
-                    sep = stmt.separators[i]
+                if i < len(plain.separators):
+                    sep = plain.separators[i]
                     if sep == ',':
                         # Next 14-column zone; the last zone starts a new line
                         if file_info is None:
@@ -1543,18 +1552,24 @@ class Interpreter:
                             # a file has no last-zone rule: it pads, wrapping
                             action, count = 'pad', (col // 14 + 1) * 14 - col
                         if action == 'newline':
-                            put('\n')
+                            put(newline)
                         else:
                             text, new_col = wrap_text(
-                                col, wrap_width, ' ' * count, False)
+                                col, wrap_width, ' ' * count, False, newline)
                             pieces.append(text)
                             col = new_col
-                    elif sep == '\n':
-                        put('\n')
+                    elif sep == '\n' and not isinstance(value, (TabMarker, SpcMarker)):
+                        put(newline)
                     # ';' adds nothing (number formatting has the spaces)
 
-            if not stmt.separators:
-                put('\n')                  # a bare PRINT
+            if using:
+                for chunk in self._using_chunks(using, evaluate):
+                    text, col = wrap_text(col, wrap_width, chunk, False, newline)
+                    pieces.append(text)
+                if not using.trailing_separator:
+                    put(newline)
+            elif not plain.separators:
+                put(newline)                  # a bare PRINT
         except KeyInputPending:
             # The statement runs again from its start: print nothing now
             retry = True
@@ -1565,62 +1580,29 @@ class Interpreter:
             if pieces and not retry:
                 self._send_output(file_info, file_handle, ''.join(pieces))
 
-    def execute_printusing(self, stmt):
-        """Execute PRINT USING statement - formatted print to screen or file"""
-        # Check if printing to file
-        if stmt.file_number is not None:
-            file_num = to_conint(self.evaluate_expression(stmt.file_number))
-            if file_num not in self.runtime.files:
-                raise self._file_not_open(file_num)
-            file_info = self.runtime.files[file_num]
-            if file_info['mode'] not in ['O', 'A', 'R']:
-                raise RuntimeError(f"File #{file_num} not open for output")
-            file_handle = self._file_stream(file_num, file_info)
-        else:
-            file_info = None
-            file_handle = None
+    def _using_chunks(self, stmt, evaluate):
+        """Scan the format in output order, including any text before an error."""
+        fmt = evaluate(stmt.format_string)
+        if not isinstance(fmt, str):
+            raise MBasicError(13)
+        formatter = UsingFormatter(fmt)
+        count = len(stmt.expressions)
+        missing_separator = stmt.bad_separator and count and not stmt.trailing_separator
 
-        # Evaluate format string
-        format_str = str(self.evaluate_expression(stmt.format_string))
+        def field(index):
+            if index == count:
+                raise MBasicError(2 if stmt.bad_separator else 22)
+            expr = stmt.expressions[index]
+            return evaluate(expr), self._expression_digits(expr)
 
-        # Check for empty format string
-        if not format_str:
-            raise RuntimeError("Illegal function call")
-
-        # Evaluate all expressions, keeping each one's precision: PRINT USING
-        # converts through the same routine PRINT does, so a single-precision
-        # value is six significant figures there too and 12345.67 comes out of
-        # "##,###.##" as 12,345.70. See UsingFormatter.format_numeric_field.
-        values = []
-        digits = []
-        for expr in stmt.expressions:
-            values.append(self.evaluate_expression(expr))
-            digits.append(self._expression_digits(expr))
-
-        # Create formatter and format values
-        formatter = UsingFormatter(format_str)
-        output = formatter.format_values(values, digits)
-
-        # Output to file or screen. A ';' or ',' at the end of the value list
-        # suppresses the newline, as it does on a plain PRINT.
-        newline = '' if getattr(stmt, 'trailing_separator', False) else '\n'
-        no_field = values and not formatter.has_field()
-        if no_field:
-            newline = ''    # the error comes before the end of the line (measured)
-        if file_handle:
-            self._send_output(file_info, file_handle, output + newline)
-        else:
-            self.io.output(output, end=newline)
-            if not isinstance(getattr(self.io, 'column', None), int):
-                self._fallback_column = advance_column(
-                    getattr(self, '_fallback_column', 0), output + newline)
-
-        if no_field:
-            # MBASIC scans the whole USING string, prints the literal text it
-            # found, and only then complains that there was never a field to
-            # put the value in: PRINT USING "A.B"; 5 prints A.B and stops with
-            # Illegal function call.
-            raise RuntimeError("Illegal function call")
+        # With a doubled separator the next field is invalid. A missing
+        # separator fails immediately after the last valid field.
+        size = count + int(not count or (stmt.bad_separator and not missing_separator))
+        yield from formatter.format_chunks(size, field, stop_after_value=missing_separator)
+        if missing_separator:
+            raise MBasicError(2)
+        if not formatter.has_field():
+            raise MBasicError(5)
 
     def execute_clause_statements(self, statements, resume_pc=None, restart=False):
         """Run the statements of a THEN or ELSE clause.
@@ -1656,6 +1638,8 @@ class Interpreter:
             clause_stmt = statements[index]
             try:
                 self.execute_statement(clause_stmt)
+            except ChainException:
+                raise
             except Exception as e:
                 self._note_clause_error(e, statements, index, clause_stmt, restart)
                 raise
@@ -2539,6 +2523,7 @@ class Interpreter:
 
     def execute_end(self, stmt):
         """Execute END statement"""
+        self.runtime.close_files()
         # END in a handler just ends the program: no error is reported
         self.state.pending_error = None
         # CONT after END resumes at the statement after the END, as it does
@@ -2637,6 +2622,8 @@ class Interpreter:
             DEF FND(X) = X * 2 + 1
             PRINT FND(5)  -> 11
         """
+        if not self.executing_program:
+            raise MBasicError(12)
         # Store function definition in runtime
         # The function name is already normalized to lowercase
         if type(stmt) is not ast_nodes.DefFnStatementNode:
@@ -2646,7 +2633,7 @@ class Interpreter:
             fixed.__class__ = ast_nodes.DefFnStatementNode
             fixed.type_suffix = stmt.type_suffix
             stmt = fixed
-        self.runtime.user_functions[stmt.name] = stmt
+        self.runtime.user_functions[stmt.name, stmt.type_suffix or '!'] = stmt
 
     def execute_data(self, stmt):
         """Execute DATA statement (do nothing, data already indexed)"""
@@ -2892,34 +2879,10 @@ class Interpreter:
         # Clear all arrays
         self.runtime.clear_arrays()
 
-        # Close all open files
-        # Note: Only OS-level file errors are silently ignored to match MBASIC behavior.
-        # In Python 3, IOError is an alias for OSError, so we catch both for compatibility.
-        # This differs from RESET which allows errors to propagate.
-        # We intentionally do NOT catch all exceptions (e.g., AttributeError) to avoid
-        # hiding programming errors.
-        for file_num in list(self.runtime.files.keys()):
-            try:
-                file_obj = self.runtime.files[file_num]
-                if hasattr(file_obj, 'close'):
-                    file_obj.close()
-            except (OSError, IOError):
-                # Silently ignore OS-level file close errors (e.g., already closed, permission denied)
-                pass
-        self.runtime.files.clear()
-        self.runtime.field_buffers.clear()
+        runtime.close_files(ignore_errors=True)
+        if not self.executing_program and hasattr(getattr(self, 'interactive_mode', None), 'cont_invalid'):
+            self.interactive_mode.cont_invalid = True
 
-        # State preservation for CHAIN compatibility:
-        #
-        # PRESERVED by CLEAR (not cleared):
-        #   - runtime.common_vars (list of COMMON variable names - the list itself, not values)
-        #   - ERR and ERL
-        #
-        # NOT PRESERVED (cleared above):
-        #   - All variables and arrays
-        #   - All open files (closed and cleared)
-        #   - Field buffers
-        #
         self.runtime.set_memory(memory_top, stack_space)
 
     def execute_randomize(self, stmt):
@@ -3268,7 +3231,7 @@ class Interpreter:
             if self.state.input_buffer:
                 # Use buffered input from provide_input()
                 line = self.state.input_buffer.pop(0)
-                self._screen_line_ended()
+                self._screen_line_ended(line if stmt.keep_cursor else None)
             else:
                 # No buffered input - need to wait for user input
                 # Show prompt
@@ -3363,18 +3326,28 @@ class Interpreter:
             raise MBasicError(22)
 
         # Output to file or screen
-        self._send_output(file_info, file_handle, output + '\n')
+        newline = file_info.get('newline', '\n') if file_info else '\n'
+        self._send_output(file_info, file_handle, output + newline)
 
-    def _in_program_line(self):
-        """True when the running statement belongs to a program line, False
-        for a statement typed at the Ok prompt (run as line 0)."""
-        return bool(self.runtime.pc and self.runtime.pc.line_num)
+    def restart_program(self, program, start_line=None, chain_state=None):
+        """Replace the active program without entering another execution loop."""
+        if start_line is not None and start_line not in program.line_asts:
+            # RUN resets ON ERROR before it looks up the destination.
+            self.runtime.error_handler = None
+            raise MBasicError(8)
+        self.runtime.dynamic_types = True
+        self.runtime.reset_for_run(program.line_asts, program.lines)
+        if chain_state is not None:
+            self.runtime.restore_chain_state(chain_state)
+        if start_line is not None:
+            self.runtime.pc = PC.from_line(start_line)
+        raise ChainException()
 
     def _stop_after_read_abort(self):
         """LOAD/MERGE hit a bad file line. MBASIC prints the bare message
         (already printed) and returns to Ok: no ON ERROR handler runs and the
         running program stops."""
-        if self._in_program_line():
+        if self.executing_program:
             self.runtime.pc = self.runtime.pc.stop("END")
 
     def execute_load(self, stmt):
@@ -3387,8 +3360,13 @@ class Interpreter:
 
         # Delegate to interactive mode if available
         if hasattr(self, 'interactive_mode') and self.interactive_mode:
-            if self.interactive_mode.cmd_load(filename, from_program=self._in_program_line()):
+            if self.interactive_mode.cmd_load(filename, from_program=self.executing_program):
                 self._stop_after_read_abort()
+            elif stmt.run_flag:
+                self.interactive_mode.cmd_run()
+            elif self.executing_program:
+                self.runtime.close_files()
+                self.runtime.pc = self.runtime.pc.stop("END")
         else:
             raise RuntimeError("LOAD not available in this context")
 
@@ -3421,7 +3399,7 @@ class Interpreter:
                 # RUN "filename" - load and run file
                 self._check_file_name(target_value)
                 if hasattr(self, 'interactive_mode') and self.interactive_mode:
-                    if self.interactive_mode.cmd_load(target_value, from_program=self._in_program_line()):
+                    if self.interactive_mode.cmd_load(target_value, from_program=self.executing_program):
                         # A bad file line ends RUN "file" before the run
                         self._stop_after_read_abort()
                         return
@@ -3459,18 +3437,8 @@ class Interpreter:
                 self.runtime.pc = self.runtime.pc.stop("END")
 
     def execute_common(self, stmt):
-        """Execute COMMON statement
-
-        COMMON variable1, variable2, array1(), ...
-
-        Declares variables to be shared across CHAIN operations.
-        Variable order and type matter, not names.
-        """
-        # Add variable names to common_vars list in order
-        for var_name in stmt.variables:
-            # Note: We store the variable name as-is
-            if var_name not in self.runtime.common_vars:
-                self.runtime.common_vars.append(var_name)
+        """CHAIN scans the declarations in the source, even on skipped lines."""
+        pass
 
     def execute_chain(self, stmt):
         """Execute CHAIN statement
@@ -3595,7 +3563,7 @@ class Interpreter:
         if hasattr(self, 'interactive_mode') and self.interactive_mode:
             # quiet: MBASIC prints nothing when a running program MERGEs -
             # the summary belongs to the interactive command only.
-            if self.interactive_mode.cmd_merge(filename, quiet=True, from_program=self._in_program_line()):
+            if self.interactive_mode.cmd_merge(filename, quiet=True, from_program=self.executing_program):
                 self._stop_after_read_abort()
         else:
             raise RuntimeError("MERGE not available in this context")
@@ -3626,35 +3594,18 @@ class Interpreter:
         self.runtime.npc = PC.halted()
 
     def execute_delete(self, stmt):
-        """Execute DELETE statement - remove lines from program AST.
+        """Delete a line or a range with an explicit final line."""
+        if stmt.end is None:
+            raise MBasicError(5)
 
-        DELETE 100       - Delete line 100
-        DELETE 10-50     - Delete lines 10 through 50
-        DELETE 10-       - Delete lines 10 to end
-        DELETE -50       - Delete lines from beginning to 50
-        DELETE           - Delete all lines
-
-        Note: This implementation preserves variables and ALL runtime state when deleting
-        lines. DELETE only removes lines from the program AST, leaving variables, open
-        files, error handlers, and loop stacks intact. This differs from NEW which clears
-        both lines and variables (via clear_variables/clear_arrays).
-        """
         # Delegate to interactive mode if available
         if hasattr(self, 'interactive_mode') and self.interactive_mode:
-            # Convert stmt to string args for cmd_delete
-            args = ""
-            if stmt.start and stmt.end:
-                start = int(self.evaluate_expression(stmt.start))
-                end = int(self.evaluate_expression(stmt.end))
-                args = f"{start}-{end}"
-            elif stmt.start:
-                start = int(self.evaluate_expression(stmt.start))
-                args = f"{start}-"
-            elif stmt.end:
-                end = int(self.evaluate_expression(stmt.end))
-                args = f"-{end}"
-
+            end = int(self.evaluate_expression(stmt.end))
+            start = int(self.evaluate_expression(stmt.start)) if stmt.start else ''
+            args = f"{start}-{end}"
             self.interactive_mode.cmd_delete(args)
+            if self.executing_program:
+                self.runtime.pc = self.runtime.pc.stop("END")
             return
 
         # Fallback: Evaluate start and end expressions
@@ -3670,6 +3621,8 @@ class Interpreter:
         # Get all line numbers from statement table
         all_line_nums = list(set(pc.line_num for pc in self.runtime.statement_table.statements.keys() if pc.line_num is not None))
 
+        if end_line not in all_line_nums or (start_line is not None and start_line > end_line):
+            raise MBasicError(5)
         # Determine which lines to delete
         lines_to_delete = []
         for line_num in all_line_nums:
@@ -3695,6 +3648,8 @@ class Interpreter:
 
             # Remove statements from statement_table
             self.runtime.statement_table.delete_line(line_num)
+        if self.executing_program:
+            self.runtime.pc = self.runtime.pc.stop("END")
 
     def execute_renum(self, stmt):
         """Execute RENUM statement - renumber program lines.
@@ -3914,10 +3869,10 @@ class Interpreter:
                 file_handle = self.fs.open(filename, "r", binary=True)
             elif mode == "O":
                 # Open for output
-                file_handle = self.fs.open(filename, "w", binary=False)
+                file_handle = self.fs.open(filename, "w", binary=True)
             elif mode == "A":
                 # Open for append
-                file_handle = self.fs.open(filename, "a", binary=False)
+                file_handle = self.fs.open(filename, "a", binary=True)
             elif mode == "R":
                 # Random access - open for both read and write, create if doesn't exist
                 try:
@@ -3939,11 +3894,13 @@ class Interpreter:
             # Store file handle and mode
             self.runtime.files[file_num] = {
                 'lof': sector_count,
+                'binary_output': mode in ('O', 'A'),
+                'newline': '\r\n' if mode == 'R' or self.settings_manager.get('cpm_line_endings') else os.linesep,
                 'handle': file_handle,
                 'mode': mode,
                 'filename': filename,
                 'record_length': record_length,
-                'eof': False
+                'eof': mode == 'R'
             }
             if stmt.record_length is not None and mode in ("I", "O"):
                 # Only a random file has a record length. The binary opens the file
@@ -3968,11 +3925,7 @@ class Interpreter:
         which ensure files are closed without needing to track which files are open.
         """
         if not stmt.file_numbers:
-            # CLOSE with no arguments - close all files
-            for file_num in list(self.runtime.files.keys()):
-                self.runtime.files[file_num]['handle'].close()
-                del self.runtime.files[file_num]
-            self.runtime.field_buffers.clear()
+            self.runtime.close_files()
         else:
             # Close specific file numbers
             for file_num_expr in stmt.file_numbers:
@@ -4162,7 +4115,8 @@ class Interpreter:
 
         # Read data into buffer
         data = file_handle.read(record_size)
-        if len(data) < record_size:
+        file_info['eof'] = len(data) < record_size
+        if file_info['eof']:
             # Pad with spaces if we read past EOF
             data += b' ' * (record_size - len(data))
 
@@ -4768,6 +4722,8 @@ class Interpreter:
             return int_modulo(left, right)
 
         # Relational
+        elif op == TokenType.ANY_RELATION:
+            return -1
         elif op == TokenType.EQUAL:
             return -1 if left == right else 0
         elif op == TokenType.NOT_EQUAL:
@@ -4906,50 +4862,23 @@ class Interpreter:
             return func(*args)
 
         # Not a builtin, check for user-defined function
-        func_def = self.runtime.user_functions.get(expr.name)
-        if not func_def or (func_def.type_suffix or '!') != (expr.type_suffix or '!'):
-            # FNA and FNA% are two names: the function is the one of that type
-            raise RuntimeError(f"Undefined function: {expr.name}")
-
-        # A function is its name and its type: DEF FNA$ is not FNA (measured: Undefined
-        # user function). Both types are the ones the DEF types give at the DEF and at the call.
-        if expr.def_types is not None and (expr.type_suffix or '!') != (func_def.type_suffix or '!'):
+        func_def = self.runtime.user_functions.get((expr.name, expr.type_suffix or '!'))
+        if func_def is None:
             raise MBasicError(18)
+        if len(expr.arguments) != len(func_def.parameters):
+            raise MBasicError(2)
 
-        # Evaluate arguments
         args = [self.evaluate_expression(arg) for arg in expr.arguments]
-
-        # Create token info from function call expression
-        call_token = self._make_token_info(expr)
-
-        # Save parameter values (function parameters shadow variables)
-        # Note: get_variable_for_debugger() and debugger_set=True are used to avoid
-        # triggering variable access tracking. This save/restore is internal function
-        # call machinery, not user-visible variable access. The tracking system
-        # (if enabled) should distinguish between:
-        # - User code variable access (tracked for debugging/variables window)
-        # - Internal implementation details (not tracked)
-        # Maintainer warning: Ensure all internal variable operations use debugger_set=True
-        saved_vars = {}
-        for i, param in enumerate(func_def.parameters):
-            param_name = param.name + (param.type_suffix or "")
-            saved_vars[param_name] = self.runtime.get_variable_for_debugger(param.name, param.type_suffix)
-            if i < len(args):
-                value = args[i]
-                # The parameter has the type the DEF types give when the call runs (a
-                # DEFINT behind the DEF FN rounds the argument); it is kept under the
-                # name the body reads.
+        with self.runtime.local_parameters(func_def.parameters):
+            for param, value in zip(func_def.parameters, args):
                 call_suffix = parameter_suffix(expr, param)
                 keep = False
                 if (call_suffix or '!') != (param.type_suffix or '!'):
                     value = coerce_to_type(value, call_suffix)
                     keep = '$' not in (call_suffix, param.type_suffix)
-                # Set parameter to argument value - this is part of function call
-                # Use debugger_set=True to avoid tracking this internal variable operation
-                self.runtime.set_variable(param.name, param.type_suffix, value, token=call_token, limits=self.limits, debugger_set=True, keep_value=keep)
-
-        # Evaluate function expression
-        result = self.evaluate_expression(func_def.expression)
+                self.runtime.set_variable(param.name, param.type_suffix, value,
+                                          limits=self.limits, debugger_set=True, keep_value=keep)
+            result = self.evaluate_expression(func_def.expression)
 
         # The result has the type of the function (FNA% rounds to an integer, a
         # $ function must give a string and the others a number); with a DEFtype
@@ -4962,12 +4891,6 @@ class Interpreter:
             raise TypeError("Type mismatch")
         elif fn_type == '%':
             result = to_int_operand(result)
-
-        # Restore parameter values (use debugger_set=True to avoid tracking)
-        for param_name, saved_value in saved_vars.items():
-            base_name = param_name.rstrip('$%!#')
-            type_suffix = param_name[-1] if param_name[-1] in '$%!#' else None
-            self.runtime.set_variable(base_name, type_suffix, saved_value, debugger_set=True)
 
         # The result becomes the type of the function (measured): FNA% rounds
         # through FRCINT (Overflow over 32767), and a string body for a number

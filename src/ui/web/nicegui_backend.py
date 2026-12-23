@@ -2136,12 +2136,15 @@ class NiceGUIBackend(UIBackend):
         """The text of an in-memory file, or None after saying it is not found."""
         from src.error_codes import format_error_message, FILE_NOT_FOUND
         try:
-            handle = self.sandboxed_fs.open(filename, 'r')
+            handle = self.sandboxed_fs.open(filename, 'r', binary=True)
         except OSError:
             self._append_output(format_error_message(FILE_NOT_FOUND) + "\n")
             return None
         try:
-            return handle.read()
+            content = handle.read()
+            if content.startswith((b'\xff', b'\xfe')):
+                raise RuntimeError("Bad file mode")
+            return content.decode('utf-8')
         finally:
             handle.close()
 
@@ -2182,10 +2185,12 @@ class NiceGUIBackend(UIBackend):
         was aborted, so that a running program stops (as in the CLI)."""
         name = self._program_file_name(filename)
         if name is None:
-            return None
+            return True
+        if from_program and not self.sandboxed_fs.exists(name):
+            raise RuntimeError(f"File not found: {name}")
         text = self._read_program_file(name)
         if text is None:
-            return None
+            return True
         success, errors = self.program.load_from_text(text, name)
         for notice in self.program.take_notices():
             self._append_output(notice + "\n")     # "Overflow" for 1E39
@@ -2267,6 +2272,8 @@ class NiceGUIBackend(UIBackend):
         tick timer afterwards, because the interpreter has work.
         """
         from src.error_codes import format_error_message, UNDEFINED_LINE_NUMBER
+        if self.interpreter.executing_program:
+            self.interpreter.restart_program(self.program, start_line)
         if self.exec_timer:
             self.exec_timer.cancel()
             self.exec_timer = None
@@ -2318,10 +2325,7 @@ class NiceGUIBackend(UIBackend):
             return
 
         runtime = self.runtime
-        saved = runtime.get_all_variables()
-        if not all_flag:
-            common = {name.lower() for name in runtime.common_vars}
-            saved = [v for v in saved if v['name'].lower() in common]
+        saved = runtime.chain_state(all_flag, merge, self.program.line_asts)
 
         # DELETE range: MBASIC deletes these lines of the old program before it
         # merges the file, after it opened the file. A missing first or last
@@ -2352,8 +2356,7 @@ class NiceGUIBackend(UIBackend):
         self._refresh_editor()
 
         self.cmd_run(start_line)
-        if saved:
-            runtime.update_variables(saved)
+        runtime.restore_chain_state(saved)
 
     def cmd_system(self) -> None:
         """SYSTEM ends the program of this session, not the shared server."""

@@ -25,18 +25,18 @@ To call a program and pass variables to it from the current program.
 
 The CHAIN statement loads and runs another BASIC program, optionally passing variables to it.
 
-### Parameters:
-- **MERGE** - Merges the new program with the current one instead of replacing it
-- **filename** - Name of the program to chain to. If no extension is provided, .BAS is assumed
-- **line number exp** - Optional starting line number in the chained program
-- **ALL** - Pass all variables to the chained program (requires COMMON statement)
-- **DELETE range** - Delete specified lines before chaining (e.g., DELETE 1000-2000)
+### Program and variables
 
-### Variable Passing:
-Variables are only passed to the chained program if they are declared in a COMMON statement. Without ALL, only COMMON variables are passed. With ALL, all variables are passed.
+- `MERGE` adds or replaces numbered lines in the current program. A plain `CHAIN` replaces the program.
+- The CLI adds `.bas` if you omit the extension. The start line defaults to the first line.
+- `ALL` passes all program variables and arrays. No `COMMON` statement is necessary.
+- Without `ALL`, `CHAIN` passes only the scalars and arrays in `COMMON`.
+- `DELETE` removes the specified lines before a merge. Both endpoints must exist.
 
-### Memory:
-The current program is removed from memory unless MERGE is specified. Open files remain open across the chain operation.
+A plain `CHAIN` resets the default variable types to single precision and the array base to zero.
+It keeps the number of elements in each dimension of a shared array.
+`CHAIN MERGE` keeps the default types and the array base.
+The Python interpreter closes the data files when it starts the new text program.
 
 ## Example
 

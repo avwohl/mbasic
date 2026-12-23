@@ -10,7 +10,7 @@ keywords:
 - cpm
 - mbasic 5.21
 - portability
-description: Complete guide to MBASIC 5.21 compatibility and differences from CP/M MBASIC
+description: Compatibility of the Python interpreter with MBASIC 5.21 for CP/M
 ---
 
 # MBASIC Compatibility Guide
@@ -21,32 +21,32 @@ This document describes compatibility between **MBASIC-2025** (this implementati
 
 ## Compatibility Level
 
-This interpreter provides **100% compatibility** for standard MBASIC 5.21 programs, plus [modern extensions](extensions.md) for development.
+The Python interpreter runs text listings from MBASIC 5.21.
+The [interpreter review](../../dev/MBASIC_521_INTERPRETER_REVIEW.md) gives test programs and results from the original binary and the Python CLI.
 
-### What This Means
+### Program changes in the CLI
 
-- ✓ All language features work identically to MBASIC 5.21
-- ✓ All statements and functions produce the same results
-- ✓ All error codes and messages match the original
-- ✓ File I/O behavior is consistent
-- ✓ Numeric precision matches CP/M MBASIC
-- ✓ String handling is identical
+- `RUN "file"` starts the new program only if the load succeeds. A missing file gives error 53.
+- `DELETE 10-20` requires line 20. Line 10 can be absent. `DELETE 10-` gives error 5.
+- After a successful edit, `LOAD` or `CLEAR`, `CONT` cannot resume the old program.
+- `CHAIN` keeps variables and arrays from `COMMON`. `CHAIN "file",,ALL` keeps all program variables.
+- `CHAIN MERGE` keeps the default types and the array base. A plain `CHAIN` resets both.
 
-## Fully Compatible Features
+## Supported Features
 
 ### Core Language
 
-**All statements work exactly as in MBASIC 5.21:**
+The interpreter supports these language features with the exceptions in the review.
 
 - Variable types and type suffixes ($, %, !, #)
-- All operators (arithmetic, relational, logical)
+- Arithmetic, relational and logical operators
 - Control flow (IF/THEN/ELSE, FOR/NEXT, WHILE/WEND, GOTO, GOSUB)
 - Arrays and DIM statement
 - DATA/READ/RESTORE
 - DEF FN user-defined functions
 - Error handling (ON ERROR, RESUME, ERR, ERL)
 
-**All 50+ built-in functions:**
+**Examples of built-in functions**
 
 - Mathematical: SIN, COS, TAN, ATN, LOG, EXP, SQR, ABS, INT, SGN, etc.
 - String: LEFT$, RIGHT$, MID$, LEN, CHR$, ASC, INSTR, etc.
@@ -55,21 +55,28 @@ This interpreter provides **100% compatibility** for standard MBASIC 5.21 progra
 
 ### File I/O
 
-**Sequential files:** Fully compatible
+**Sequential files**
+
 - OPEN "O", #1, "FILE.TXT"
 - PRINT #1, data
 - INPUT #1, variables
 - LINE INPUT #1, string$
 - CLOSE #1
 
-**Line ending support:** More permissive than MBASIC 5.21
+The Python interpreter writes each `CHR$` value as one byte. By default, it uses the host convention for line breaks.
+For CP/M line endings, enter `SET "cpm_line_endings" 1` before you open the output file.
+Enter `SET "cpm_line_endings" 0` to restore the default.
+
+**Line endings on input**
+
 - CP/M MBASIC 5.21: Only recognizes CRLF (`\r\n`)
 - This implementation: Recognizes CRLF, LF (`\n`), and CR (`\r`)
 - CRLF treated as one line ending (not two)
 - Empty lines preserved (e.g., `\n\n` = two lines)
 - Cross-platform: Reads files from Linux, Windows, Mac
 
-**CP/M ^Z EOF handling:** Exactly matches MBASIC 5.21
+**CP/M end of file on sequential input**
+
 - ^Z (Control-Z, ASCII 26) marks end of file
 - Reading stops at first ^Z encountered
 - Partial lines before ^Z are returned
@@ -78,7 +85,8 @@ This interpreter provides **100% compatibility** for standard MBASIC 5.21 progra
 
 See [Sequential Files Guide](../../user/sequential-files.md) for complete details.
 
-**Random access files:** Fully compatible
+**Random access files**
+
 - OPEN "R", #1, "FILE.DAT", record_length
 - FIELD #1, width AS field$, ...
 - GET #1, record_number
@@ -86,7 +94,12 @@ See [Sequential Files Guide](../../user/sequential-files.md) for complete detail
 - LSET field$ = value$
 - RSET field$ = value$
 
-**Binary I/O:** Fully compatible
+On a random file, `EOF` returns −1 after a short read. It returns 0 after a full record.
+`GET` moves the cursor to the start of the record. `INPUT$` reads from that cursor.
+The sector counts in `LOC` and `LOF` can differ from CP/M at a file or extent boundary.
+
+**Binary I/O**
+
 - MKI$/MKS$/MKD$ - Create binary representations
 - CVI/CVS/CVD - Convert from binary
 - LOC, LOF, EOF - File position queries
@@ -95,9 +108,14 @@ See [Sequential Files Guide](../../user/sequential-files.md) for complete detail
 
 - Line numbers (0-65529)
 - Multiple statements per line with `:`
-- Line continuation not supported (MBASIC 5.21 behavior)
+- One logical line per input line in the CLI
 - Comments with REM or `'`
 - All line ending formats (CR, LF, CRLF)
+
+The CLI saves text with `SAVE "NAME"` or `SAVE "NAME",A`.
+To transfer a program from CP/M, use `SAVE "NAME",A` on the original interpreter.
+For tokenized or protected files, the CLI reports `Bad file mode` and keeps the program in memory.
+A text file with a bad line can still replace the program with the lines before the error.
 
 ## Intentional Differences
 
@@ -123,16 +141,10 @@ This implementation:
 
 **Rationale:** Direct memory access is not portable across modern operating systems.
 
-**INP/OUT** - Not implemented
+**INP, OUT and WAIT**
 
-```basic
-10 X = INP(255)       ' Read from I/O port - NOT SUPPORTED
-20 OUT 128, 42        ' Write to I/O port - NOT SUPPORTED
-```
-
-Error: "Illegal function call"
-
-**Rationale:** I/O ports are CP/M hardware-specific and don't exist on modern systems.
+The interpreter checks the arguments. `INP` returns zero and `OUT` discards the value.
+If the simulated input cannot satisfy `WAIT`, the interpreter reports `Illegal function call`.
 
 **USR** - Not implemented
 
@@ -164,7 +176,7 @@ OPEN "O", #1, "../data/file.txt"   ' Relative path
 
 **File names:**
 - CP/M: 8.3 format required (FILENAME.EXT)
-- CLI/Tk/Curses: Any valid OS filename (long names OK)
+- The Python interpreter supports host paths. The `cpm_file_names` option controls checks on simple file names in a program.
 
 **Drive letters:**
 - CP/M: A:, B:, C:, etc.
@@ -217,43 +229,23 @@ This implementation:
 - No cursor positioning in program output (not in original MBASIC 5.21)
 - No screen control commands available in BASIC programs
 
-**Width statement:**
+**Width statement**
 
-```basic
-10 WIDTH 80              ' Accepted (no-op)
-```
-
-Note: WIDTH is parsed for compatibility but performs no operation. Terminal width is controlled by the UI or OS. The "WIDTH LPRINT" syntax is not supported.
+`WIDTH` controls the line width for ordinary `PRINT` output. The initial width is 80.
+`WIDTH LPRINT` checks the argument. The CLI has no printer output.
 
 ### 4. Memory Model
 
-**Memory management:**
-
-MBASIC 5.21:
-- Fixed memory allocation (CP/M TPA)
-- FRE(0) returns available bytes
-- CLEAR statement sets string space
-
-This implementation:
-- Dynamic memory allocation (Python)
-- FRE(0) returns a reasonable value
-- CLEAR works but memory management is automatic
-
-**Practical impact:** None. Programs that ran in CP/M's limited memory will work fine.
+The original interpreter uses a shared address space for code, variables and strings.
+Python tracks a byte budget for strings. `FRE` reports an estimate and `CLEAR` resets the program state.
+See [the memory model decision](../../dev/NO_MEMORY_MODEL.md).
 
 ### 5. Numeric Precision
 
-**Floating point:**
-
-Both use:
-- Single precision: ~7 decimal digits (Microsoft Binary Format)
-- Double precision: ~16 decimal digits
-
-Minor differences may occur in the least significant digits due to:
-- Z80 vs. modern CPU floating point
-- Rounding differences in transcendental functions
-
-**Practical impact:** Negligible for typical BASIC programs.
+MBASIC 5.21 uses Microsoft Binary Format (MBF). The Python interpreter uses IEEE floating point.
+Equality tests, overflow and the results of math functions can differ.
+`MKI$` and `CVI` use the same signed 16-bit integers on both systems.
+The bytes for `MKS$` and `MKD$` differ. `CVS` and `CVD` in Python expect IEEE data.
 
 ## Known Limitations
 
@@ -297,13 +289,11 @@ See `tests/HOW_TO_RUN_REAL_MBASIC.md` for details, and
 
 ### From CP/M MBASIC 5.21
 
-**No changes needed** for programs that use:
-- Standard BASIC statements and functions
-- File I/O (sequential or random)
-- Error handling
-- Arrays and calculations
+After you transfer a program, compare its output and files with the original results.
+Check the [known differences](../../dev/MBASIC_521_INTERPRETER_REVIEW.md) for the statements that the program uses.
 
-**Minor changes needed** for programs that use:
+**Machine-specific features**
+
 - PEEK/POKE - Remove or replace with variables
 - INP/OUT - Remove hardware-specific code
 - Drive letters - Update to OS paths
@@ -356,19 +346,10 @@ See [Extensions Guide](extensions.md) for complete details.
 
 ## Error Messages
 
-All error messages match MBASIC 5.21:
-
-- "Syntax error"
-- "Type mismatch"
-- "Overflow"
-- "Out of data"
-- "Illegal function call"
-- "Division by zero"
-- "Subscript out of range"
-- "File not found"
-- And 50+ more...
-
-Error codes (ERR) match MBASIC 5.21 exactly.
+The 40 numbered messages in `src/error_codes.py` match the 5.21 error table.
+`PRINT USING "#";"A"` gives `Type mismatch` on both interpreters.
+`ERL` can report the full range of line numbers. Use a single or double variable to store values above 32767.
+An assignment to an integer variable still gives `Overflow` for those values.
 
 ## Line Number Limits
 
@@ -380,7 +361,7 @@ Both MBASIC 5.21 and this implementation:
 ## String Limits
 
 - **Maximum string length:** 255 characters (MBASIC 5.21 limit maintained)
-- **String space:** Dynamic allocation (no practical limit)
+- **String space** — A program can exhaust the string budget and receive error 14.
 
 ## Array Limits
 
@@ -391,8 +372,8 @@ Both MBASIC 5.21 and this implementation:
 ## File Limits
 
 - **Maximum files open:** 15 (files #1 through #15)
-- **File number 0:** Reserved for terminal
-- **Record length:** 1 to 32767 bytes for random files
+- MBASIC 5.21 reserves file number 0 for program transfers. Use numbers 1 through 3 for the default CP/M configuration.
+- For a random file, the Python interpreter accepts a record length from 0 through 128 bytes. The default is 128.
 
 ## See Also
 

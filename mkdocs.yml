@@ -322,6 +322,7 @@ nav:
     - Demos: library/demos/index.md
   - Developer:
     - dev/index.md
+    - MBASIC 5.21 Interpreter Review: dev/MBASIC_521_INTERPRETER_REVIEW.md
     - Project Structure: dev/PROJECT_STRUCTURE.md
     - Testing: dev/TESTING.md
     - Testing Guide: dev/TESTING_GUIDE.md

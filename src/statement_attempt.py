@@ -66,7 +66,7 @@ class StatementAttempt:
         if file_num in self._file_positions:
             return
         try:
-            self._file_positions[file_num] = handle.tell()
+            self._file_positions[file_num] = (handle, handle.tell())
         except (OSError, ValueError, AttributeError):
             # A handle with no seekable position - nothing to restore, and a
             # keyboard read is not worth failing over.
@@ -83,12 +83,12 @@ class StatementAttempt:
             if rnd is not None:
                 rnd.restore(self._rnd_state)
 
-        for file_num, position in self._file_positions.items():
+        for file_num, (handle, position) in self._file_positions.items():
             file_info = getattr(runtime, 'files', {}).get(file_num)
             if not file_info:
                 continue                # closed since - nothing to rewind
             try:
-                file_info['handle'].seek(position)
+                handle.seek(position)
             except (OSError, ValueError, AttributeError, KeyError):
                 pass
         self.reset()

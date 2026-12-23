@@ -18,7 +18,9 @@ def run_interpreter(directory, source, name="e.bas"):
     (directory / name).write_text(source)
     result = subprocess.run(
         [sys.executable, str(ROOT / "mbasic"), str(directory / name), "--ui", "cli"],
-        input="RUN\nSYSTEM\n", cwd=directory, capture_output=True, text=True, timeout=60)
+        # A syntax error opens EDIT. At EOF the editor quits without
+        # interpreting the S of SYSTEM as a search command.
+        input="RUN\n", cwd=directory, capture_output=True, text=True, timeout=60)
     lines = result.stdout.replace("\r", "").split("\n")
     start = lines.index("Ok") + 1 if "Ok" in lines else 0     # skip the banner
     out = []

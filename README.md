@@ -1,17 +1,17 @@
 # MBASIC-2025: Modern MBASIC 5.21 Interpreter & Compilers
 
-A complete implementation of Microsoft BASIC-80 5.21 (CP/M era) with an interactive interpreter and TWO compiler backends (Z80/8080 + JavaScript), written in Python.
+MBASIC-2025 implements Microsoft BASIC-80 5.21 for CP/M in Python. It includes an interactive interpreter and two compiler backends (Z80/8080 and JavaScript).
 
 > **About MBASIC:** MBASIC was a BASIC interpreter originally developed by Microsoft in the late 1970s. This is an independent, open-source reimplementation created for educational purposes and historical software preservation. See [MBASIC History](https://github.com/avwohl/mbasic/blob/main/docs/history/MBASIC_HISTORY.md) for more information.
 >
 > **📄 Want the full story?** See [MBASIC Project Overview](https://github.com/avwohl/mbasic/blob/main/docs/MBASIC_PROJECT_OVERVIEW.md) for a comprehensive feature showcase.
 
-**Status:** Full MBASIC 5.21 implementation complete with 100% compatibility in interpreter and both compiler backends.
+The [interpreter review](https://github.com/avwohl/mbasic/blob/main/docs/dev/MBASIC_521_INTERPRETER_REVIEW.md) compares the Python CLI with the original 5.21 binary. It includes test programs, verified fixes and remaining differences.
 
-## 🎉 THREE Complete Implementations
+## Three implementations
 
-### Interactive Interpreter (100% Complete)
-- ✅ **100% Compatible**: All original MBASIC 5.21 programs run unchanged
+### Interactive Interpreter
+- **Program files** — The interpreter reads and writes text listings. For original 5.21 programs, use `SAVE "NAME",A` in the CP/M interpreter.
 - ✅ **Modern Extensions**: Optional debugging commands (BREAK, STEP, WATCH, STACK)
 - ✅ **Multiple UIs**: CLI (classic), Curses, Tk (GUI), Web (browser)
 - ✅ **Full REPL**: Interactive command mode with RUN, LIST, SAVE, LOAD, etc.

@@ -3315,12 +3315,14 @@ class TkBackend(UIBackend):
 
     # UIBackend interface methods
 
-    def cmd_run(self, start_line=None) -> None:
+    def cmd_run(self, start_line=None, chain_state=None) -> None:
         """Execute RUN command - run the program.
 
         Args:
             start_line: Optional line number to start execution at (for RUN line_number)
         """
+        if self.interpreter.executing_program:
+            self.interpreter.restart_program(self.program, start_line, chain_state)
         try:
             # The output scrolls on like a teletype: RUN does not clear it.
             self._set_status("Running...")
@@ -3367,6 +3369,9 @@ class TkBackend(UIBackend):
                     return
                 # Set PC to start at the specified line (after start() has built statement table)
                 self.runtime.pc = PC.from_line(start_line)
+
+            if chain_state is not None:
+                self.runtime.restore_chain_state(chain_state)
 
             # Set breakpoints if any
             if self.breakpoints:
@@ -3489,8 +3494,11 @@ class TkBackend(UIBackend):
                     interval=30
                 )
         except Exception as e:
+            if from_program:
+                raise
             self._add_output(message_for(e) + "\n")
             self._set_status("Load error")
+            return True
 
     def cmd_merge(self, filename: str, quiet: bool = False, from_program: bool = False):
         """Execute MERGE command - merge file into current program.

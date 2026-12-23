@@ -21,7 +21,15 @@ To generate a line number automatically after every carriage return.
 
 ## Remarks
 
-AUTO begins numbering at <line number> and increments each subsequent line number by <increment>. The default for both values is 10. If <line number> is followed by a comma but <increment> is not specified, the last increment specified in an AUTO command is assumed. If AUTO generates a line number that is already being used, an asterisk is printed after the number to warn the user that any input will replace the existing line. However, typing a carriage return immediately after the asterisk will save the line and generate the next line number. AUTO is terminated by typing Control-C. The line in which Control-C is typed is not saved. After Control-C is typed, BASIC returns to command level.
+By default, `AUTO` starts at line 10 and adds 10 for each new line.
+Use `AUTO .` to start at the current line.
+A comma without an increment reuses the last increment. For example, after `AUTO 100,5`, `AUTO 200,` gives 200, 205 and 210.
+
+An asterisk marks an existing line. New text replaces that line.
+In the Python CLI, press Enter on an empty line or press Ctrl+C to exit.
+The CLI keeps the old line in both cases.
+On the original interpreter, Enter alone keeps the old line and advances to the next number.
+Press Ctrl+C to exit.
 
 ## Example
 

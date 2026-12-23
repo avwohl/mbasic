@@ -23,14 +23,18 @@ To pass variables to a CHAINed program.
 
 ## Remarks
 
-The COMMON statement is used in conjunction with the CHAIN statement.     COMMON statements may appear anywhere in a program, though it is recommended that they appear at the beginning. The same variable cannot appear in more than one COMMON statement. Array variables are specified by appending "()" to the variable name.   If all variables are to be passed, use CHAIN with the ALL option and omit the COMMON statement.
+`CHAIN` checks the `COMMON` declarations in the source program unless you specify `ALL`.
+A declaration can come after the `CHAIN` statement.
+Supply `()` for an array. `A`, `A%` and `A()` can identify three different values.
+Create the variables and arrays before the transfer.
+A missing variable or a repeated scalar gives `Illegal function call` at the declaration.
 
 ## Example
 
 ```basic
-100 COMMON A,B,C,D(),G$
-               110 CHAIN "PROG3",10
-                    •
+10 DIM D(2):D(1)=42:G$="RED"
+20 COMMON D(),G$
+30 CHAIN "PROG3",100
 ```
 
 ## See Also

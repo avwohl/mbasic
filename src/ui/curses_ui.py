@@ -3600,7 +3600,7 @@ class CursesBackend(UIBackend):
 
         return True
 
-    def _run_program(self, start_line=None):
+    def _run_program(self, start_line=None, chain_state=None):
         """Run the current program using tick-based interpreter.
 
         Args:
@@ -3610,6 +3610,8 @@ class CursesBackend(UIBackend):
             # Setup program (parse, load, initialize)
             if not self._setup_program(start_line):
                 return
+            if chain_state is not None:
+                self.runtime.restore_chain_state(chain_state)
 
             # Immediate mode status remains disabled during execution - program output shows in output window
 
@@ -4229,11 +4231,14 @@ class CursesBackend(UIBackend):
             )
 
         except Exception as e:
+            if from_program:
+                raise
             # LOAD of a missing file reached the user as the raw OSError -
             # "Error loading file: [Errno 2] No such file or directory:
             # 'NOSUCH.bas'" - where the binary says "File not found".
             self.output_buffer.append(message_for(e))
             self._update_output()
+            return True
 
     def _save_program(self):
         """Save program to file (uses current filename if available)."""
@@ -4588,13 +4593,15 @@ class CursesBackend(UIBackend):
 
     # Command implementations (inherited from UIBackend)
 
-    def cmd_run(self, start_line=None):
+    def cmd_run(self, start_line=None, chain_state=None):
         """Execute RUN command.
 
         Args:
             start_line: Optional line number to start execution at (for RUN line_number)
         """
-        self._run_program(start_line=start_line)
+        if self.interpreter.executing_program:
+            self.interpreter.restart_program(self.program, start_line, chain_state)
+        self._run_program(start_line=start_line, chain_state=chain_state)
 
     def cmd_list(self, args=""):
         """Execute LIST command."""

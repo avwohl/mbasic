@@ -60,11 +60,15 @@ python3 utils/convert_to_cpm.py yourfile.bas
 
 ## Character Encoding
 
-MBASIC uses **UTF-8** encoding for all files. However, when loading files:
+Program files contain text. The interpreter reads them with the host text encoding.
+For [sequential data files](sequential-files.md), the interpreter preserves each byte from 0 through 255.
+
+When the interpreter loads a program, the following rules apply.
+
 
 - **Parity bits are cleared**: High bit (bit 7) is stripped from characters
 - **Control characters are filtered**: Most control characters are removed (except CR, LF, TAB)
-- **CP/M EOF markers removed**: Ctrl+Z (`\x1a`) end-of-file markers are stripped
+- A Ctrl+Z (`\x1a`) ends the input.
 
 This ensures compatibility with files created on vintage systems that may have used 7-bit ASCII with parity or included CP/M-specific markers.
 
